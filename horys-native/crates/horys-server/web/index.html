@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Horys Camera</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <span>HORYS CAMERA</span>
+        <h1>Visão ao vivo</h1>
+      </div>
+      <div id="summary" class="summary">Conectando…</div>
+    </header>
+
+    <section id="grid" class="grid" aria-label="Câmeras"></section>
+
+    <section class="control">
+      <div class="control-head">
+        <small>CÂMERA SELECIONADA</small>
+        <h2 id="selectedName">—</h2>
+      </div>
+      <div class="ptz" aria-label="Controle PTZ">
+        <button data-dir="up" title="Cima">↑</button>
+        <button data-dir="left" title="Esquerda">←</button>
+        <button data-dir="stop" title="Parar">■</button>
+        <button data-dir="right" title="Direita">→</button>
+        <button data-dir="down" title="Baixo">↓</button>
+      </div>
+    </section>
+
+    <section class="recordings">
+      <div class="rec-head">
+        <h2>Gravações</h2>
+        <button id="refreshRec" class="ghost">Atualizar</button>
+      </div>
+      <div id="recList" class="rec-list"><p class="muted">Selecione uma câmera.</p></div>
+    </section>
+  </main>
+  <script src="hls.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

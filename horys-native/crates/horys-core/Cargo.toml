@@ -1,0 +1,17 @@
+[package]
+name = "horys-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+qrcode = "0.14.1"
+rpassword = "7.4.0"
+

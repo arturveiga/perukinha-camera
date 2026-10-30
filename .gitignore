@@ -1,0 +1,29 @@
+# Material privado de estudo e engenharia reversa
+REA/
+
+# Credenciais e dados privados
+secrets/
+**/secrets/
+*.clixml
+
+# Capturas e mídia geradas localmente
+*.h264
+*.pcap
+*.pcapng
+recordings/
+
+# Builds e dependências
+**/target/
+**/build/
+**/node_modules/
+
+# Logs e saídas locais
+*.log
+output/
+tmp/
+.playwright-cli/
+**/.venv/
+**/__pycache__/
+**/ai/models/
+**/target-updated/
+**/release-updated/

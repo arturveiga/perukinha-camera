@@ -1,0 +1,33 @@
+[Unit]
+Description=Horys Camera - servidor nativo PPPP (vídeo ao vivo + gravação)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Usuário dedicado sem privilégios (crie com: sudo useradd --system --home /opt/horys horys)
+User=horys
+Group=horys
+WorkingDirectory=/opt/horys
+
+# Caminho do binário compilado (cargo build --release -p horys-server)
+ExecStart=/opt/horys/horys-server
+
+# Variáveis de ambiente (segredos e configuração) ficam fora da unit:
+EnvironmentFile=/opt/horys/horys-server.env
+
+Restart=always
+RestartSec=5
+# Reinício agressivo porém com teto, para sobreviver a quedas de rede/câmera.
+StartLimitIntervalSec=0
+
+# Enrijecimento básico do serviço.
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+ProtectHome=read-only
+# A pasta de gravação precisa ser gravável; ajuste conforme HORYS_RECORD_DIR.
+ReadWritePaths=/var/lib/horys
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+[package]
+name = "horys-pppp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+
+[dev-dependencies]
+hex = "0.4"
+horys-core = { path = "../horys-core" }
+serde.workspace = true
+serde_json = "1.0"
+

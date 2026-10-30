@@ -1,0 +1,12 @@
+/target/
+/desktop/target/
+/live/
+/recordings/
+/dist/
+*.h264
+*.m3u8
+*.ts
+*.mp4
+/.env
+*.log
+

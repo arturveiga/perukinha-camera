@@ -1,0 +1,12 @@
+{
+  "devices": [
+    {
+      "name": "Camera",
+      "p2pid": "TNPXXX-000000-XXXXX",
+      "initString": "CONFIGURACAO_FORNECIDA_PELO_DISPOSITIVO",
+      "license": "CHAVE:LICENCA",
+      "viewPassword": "SENHA_DE_VISUALIZACAO",
+      "p2pEncrypt": true
+    }
+  ]
+}
