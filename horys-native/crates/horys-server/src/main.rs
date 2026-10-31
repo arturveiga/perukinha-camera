@@ -41,11 +41,67 @@ struct AppState {
     sessions: Arc<Mutex<HashMap<String, Arc<CameraSession>>>>,
     live_dir: Arc<PathBuf>,
     record: Arc<RecordConfig>,
+    settings: Arc<Mutex<HashMap<String, CameraSettings>>>,
+    settings_path: Arc<PathBuf>,
+    /// Último estado publicado pelo horys-tracker (pessoas, caixas, texto).
+    ai_status: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+}
+
+/// Preferências da câmera, incluindo a IA de acompanhamento. Persistem em
+/// disco; o horys-tracker lê daqui e o desktop/painel só editam.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct CameraSettings {
+    ai_tracking: bool,
+    /// Zonas privadas [x1, y1, x2, y2] normalizadas, ocultadas antes da inferência.
+    zones: Vec<[f32; 4]>,
+    schedule_enabled: bool,
+    start_hour: u8,
+    end_hour: u8,
+    pulse_ms: u64,
+    invert_x: bool,
+    invert_y: bool,
+    largest: bool,
+    /// Ao perder a pessoa por 30 s, volta para a posição padrão.
+    return_home: bool,
+}
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            ai_tracking: false,
+            zones: Vec::new(),
+            schedule_enabled: false,
+            start_hour: 8,
+            end_hour: 18,
+            pulse_ms: 120,
+            invert_x: false,
+            invert_y: false,
+            largest: false,
+            return_home: false,
+        }
+    }
+}
+
+fn load_settings(path: &FsPath) -> HashMap<String, CameraSettings> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(
+    path: &FsPath,
+    settings: &HashMap<String, CameraSettings>,
+) -> Result<(), std::io::Error> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
+    fs::rename(tmp, path)
 }
 
 /// Configuração de gravação em disco. Quando `dir` é `None` o servidor apenas
-/// transmite ao vivo; quando definida, cada câmera grava segmentos MP4
-/// fragmentados (resilientes a quedas) em `dir/<camera>/`.
+/// transmite ao vivo; quando definida, cada câmera grava arquivos MPEG-TS por
+/// janela de `segment_seconds` em `dir/<camera>/`, seguindo o mesmo arquivo
+/// mesmo quando o FFmpeg reinicia após uma queda.
 #[derive(Debug, Clone)]
 struct RecordConfig {
     dir: Option<PathBuf>,
@@ -114,6 +170,12 @@ struct CameraConfig {
 
 struct CameraSession {
     control_epoch: Arc<AtomicU64>,
+    /// Deslocamento estimado desde a posição padrão, em ms de motor
+    /// acumulados por eixo ([pan, tilt]). A câmera não informa posição
+    /// absoluta, então o retorno é feito desfazendo esse deslocamento.
+    home_offset: Arc<Mutex<[i64; 2]>>,
+    /// Geração do retorno em andamento; qualquer PTZ externo a incrementa.
+    home_run: AtomicU64,
     frames: broadcast::Sender<Vec<u8>>,
     audio: broadcast::Sender<Vec<u8>>,
     bootstrap_frame: Arc<Mutex<Option<Vec<u8>>>>,
@@ -154,6 +216,17 @@ impl PtzDirection {
         }
     }
 
+    /// Eixo ([0] pan, [1] tilt) e sentido do movimento; `None` para stop.
+    fn axis(self) -> Option<(usize, i64)> {
+        match self {
+            Self::Right => Some((0, 1)),
+            Self::Left => Some((0, -1)),
+            Self::Down => Some((1, 1)),
+            Self::Up => Some((1, -1)),
+            Self::Stop => None,
+        }
+    }
+
     fn value(self) -> Option<u32> {
         match self {
             Self::Up => Some(1),
@@ -185,6 +258,7 @@ struct CameraInfo {
     name: String,
     status: CameraStatus,
     hls_ready: bool,
+    ai_tracking: bool,
 }
 
 #[derive(Serialize)]
@@ -228,6 +302,7 @@ async fn health() -> Json<Health> {
 
 async fn cameras(State(state): State<AppState>) -> Json<Vec<CameraInfo>> {
     let sessions = state.sessions.lock().unwrap();
+    let settings = state.settings.lock().unwrap();
     Json(
         state
             .cameras
@@ -241,9 +316,71 @@ async fn cameras(State(state): State<AppState>) -> Json<Vec<CameraInfo>> {
                 hls_ready: sessions
                     .get(&camera.name.to_ascii_lowercase())
                     .is_some_and(|session| hls_is_ready(&session.hls_dir)),
+                ai_tracking: settings
+                    .get(&camera.name)
+                    .is_some_and(|saved| saved.ai_tracking),
             })
             .collect(),
     )
+}
+
+fn known_camera(state: &AppState, name: &str) -> Result<(), ApiError> {
+    if state.cameras.iter().any(|camera| camera.name == name) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("câmera não encontrada"))
+    }
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<CameraSettings>, ApiError> {
+    known_camera(&state, &name)?;
+    let settings = state.settings.lock().unwrap();
+    Ok(Json(settings.get(&name).cloned().unwrap_or_default()))
+}
+
+/// Mescla os campos enviados nas configurações salvas: o painel web manda só
+/// `ai_tracking`, o desktop manda tudo.
+async fn update_settings(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<CameraSettings>, ApiError> {
+    known_camera(&state, &name)?;
+    let serde_json::Value::Object(patch) = body else {
+        return Err(ApiError::bad_request("esperado um objeto JSON"));
+    };
+    let mut settings = state.settings.lock().unwrap();
+    let mut merged = serde_json::to_value(settings.get(&name).cloned().unwrap_or_default())
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    merged.as_object_mut().unwrap().extend(patch);
+    let updated: CameraSettings = serde_json::from_value(merged)
+        .map_err(|error| ApiError::bad_request(format!("configuração inválida: {error}")))?;
+    settings.insert(name, updated.clone());
+    save_settings(&state.settings_path, &settings)
+        .map_err(|error| ApiError::internal(format!("falha ao salvar configurações: {error}")))?;
+    Ok(Json(updated))
+}
+
+async fn get_ai_status(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    known_camera(&state, &name)?;
+    let status = state.ai_status.lock().unwrap();
+    Ok(Json(status.get(&name).cloned().unwrap_or(serde_json::json!({}))))
+}
+
+async fn put_ai_status(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    known_camera(&state, &name)?;
+    state.ai_status.lock().unwrap().insert(name, body);
+    Ok(Json(serde_json::json!({"ok":true})))
 }
 
 async fn live_h264(
@@ -362,6 +499,23 @@ async fn ptz(
     let epoch = options
         .epoch
         .unwrap_or_else(|| session.control_epoch.fetch_add(1, Ordering::SeqCst) + 1);
+    session.home_run.fetch_add(1, Ordering::SeqCst);
+    send_pulse(session, parsed, epoch, automatic, options.pulse_ms.unwrap_or(150)).await?;
+    Ok(Json(PtzResult {
+        ok: true,
+        direction,
+    }))
+}
+
+/// Envia um pulso PTZ ao worker e, se aceito, soma o movimento ao
+/// deslocamento em relação à posição padrão.
+async fn send_pulse(
+    session: Arc<CameraSession>,
+    parsed: PtzDirection,
+    epoch: u64,
+    automatic: bool,
+    pulse_ms: u64,
+) -> Result<(), ApiError> {
     tokio::task::spawn_blocking(move || {
         let (reply, response) = std_mpsc::sync_channel(1);
         session
@@ -370,7 +524,7 @@ async fn ptz(
                 direction: parsed,
                 epoch,
                 automatic,
-                pulse_ms: options.pulse_ms.unwrap_or(150),
+                pulse_ms,
                 queued: Instant::now(),
                 reply,
             })
@@ -378,14 +532,67 @@ async fn ptz(
         response
             .recv_timeout(Duration::from_millis(500))
             .map_err(|_| ApiError::bad_gateway("timeout enviando PTZ"))?
-            .map_err(ApiError::bad_gateway)
+            .map_err(ApiError::bad_gateway)?;
+        if let Some((axis, sign)) = parsed.axis() {
+            // Mesmo limite aplicado pelo PulseGuard no worker.
+            session.home_offset.lock().unwrap()[axis] += sign * pulse_ms.clamp(80, 200) as i64;
+        }
+        Ok(())
     })
     .await
-    .map_err(|error| ApiError::internal(format!("tarefa PTZ falhou: {error}")))??;
-    Ok(Json(PtzResult {
-        ok: true,
-        direction,
-    }))
+    .map_err(|error| ApiError::internal(format!("tarefa PTZ falhou: {error}")))?
+}
+
+/// Marca a posição atual como posição padrão.
+async fn set_home(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_or_start_session(&state, &name)?;
+    *session.home_offset.lock().unwrap() = [0, 0];
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
+/// Volta para a posição padrão desfazendo o deslocamento acumulado. Qualquer
+/// comando PTZ novo (manual ou da IA) interrompe o retorno. A IA passa o
+/// próprio `epoch` para continuar no controle depois do retorno.
+async fn go_home(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(options): Query<PtzOptions>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_or_start_session(&state, &name)?;
+    let epoch = options
+        .epoch
+        .unwrap_or_else(|| session.control_epoch.fetch_add(1, Ordering::SeqCst) + 1);
+    let run = session.home_run.fetch_add(1, Ordering::SeqCst) + 1;
+    tokio::spawn(async move {
+        loop {
+            if session.control_epoch.load(Ordering::SeqCst) != epoch
+                || session.home_run.load(Ordering::SeqCst) != run
+            {
+                return;
+            }
+            let offset = *session.home_offset.lock().unwrap();
+            let axis = if offset[0].abs() >= offset[1].abs() { 0 } else { 1 };
+            let remaining = offset[axis];
+            if remaining.abs() < 80 {
+                return;
+            }
+            let direction = match (axis, remaining > 0) {
+                (0, true) => PtzDirection::Left,
+                (0, false) => PtzDirection::Right,
+                (_, true) => PtzDirection::Up,
+                (_, false) => PtzDirection::Down,
+            };
+            let pulse = remaining.unsigned_abs().min(200);
+            if send_pulse(session.clone(), direction, epoch, false, pulse).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(pulse + 150)).await;
+        }
+    });
+    Ok(Json(serde_json::json!({"epoch":epoch})))
 }
 
 #[derive(Serialize)]
@@ -455,7 +662,7 @@ async fn recording_file(
     let bytes = fs::read(&path).map_err(|_| ApiError::not_found("gravação não encontrada"))?;
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CONTENT_TYPE, "video/mp2t")
         .header(
             header::CONTENT_DISPOSITION,
             format!("inline; filename=\"{file}\""),
@@ -495,6 +702,8 @@ impl CameraSession {
         clean_hls_directory(&hls_dir);
         let session = Arc::new(Self {
             control_epoch: control_epoch.clone(),
+            home_offset: Arc::new(Mutex::new([0, 0])),
+            home_run: AtomicU64::new(0),
             frames: frames.clone(),
             audio: audio.clone(),
             bootstrap_frame: bootstrap_frame.clone(),
@@ -600,6 +809,7 @@ fn run_connected(
     };
     let mut waiting_for_live_keyframe = true;
     let mut live_clock = LiveClock::default();
+    let mut lagging_since: Option<Instant> = None;
     let mut received = [0u8; 64 * 1024];
     let mut command_number = 3u16;
     let mut guard = ptz::PulseGuard::default();
@@ -680,8 +890,16 @@ fn run_connected(
                 .or_insert_with(|| VideoParser::new(decrypt_key));
             for frame in parser.push(&received[..size])? {
                 if !live_clock.accept(frame.timestamp, Instant::now()) {
-                    return Err("stream acumulou mais de 2s de atraso; reconectando".into());
+                    // Reconectar via P2P leva vários segundos; antes disso,
+                    // descarta o atraso e retoma no próximo quadro-chave.
+                    let since = *lagging_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(15) {
+                        return Err("stream com atraso por mais de 15s; reconectando".into());
+                    }
+                    waiting_for_live_keyframe = true;
+                    continue;
                 }
+                lagging_since = None;
                 if waiting_for_live_keyframe {
                     if !frame.is_i_frame {
                         continue;
@@ -721,37 +939,40 @@ impl HlsSink {
             percent_encode(camera_name)
         );
 
-        // Grava segmentos MP4 sem reconverter o vídeo. Diferente do MP4
-        // comum, os flags fragmentados mantêm o segmento em andamento
-        // reproduzível mesmo se o processo cair no meio da escrita.
-        let record_target = match record.camera_dir(camera_name) {
+        // A gravação sai por stdout e é escrita por `RecordWriter`, que segue
+        // no mesmo arquivo quando o FFmpeg é reiniciado após uma queda.
+        let record_writer = match record.camera_dir(camera_name) {
             Some(dir) => {
                 fs::create_dir_all(&dir).map_err(|error| {
                     format!("não foi possível criar pasta de gravação: {error}")
                 })?;
-                let pattern = dir.join(format!(
-                    "{}-%Y%m%d-%H%M%S.mp4",
-                    safe_camera_name(camera_name)
-                ));
-                Some(RecordTarget {
-                    pattern,
-                    segment_seconds: record.segment_seconds,
-                })
+                Some(RecordWriter::new(
+                    dir,
+                    safe_camera_name(camera_name),
+                    record.segment_seconds,
+                ))
             }
             None => None,
         };
 
-        let args = build_ffmpeg_args(&input, &playlist, &segments, record_target.as_ref());
+        let args = build_ffmpeg_args(&input, &playlist, &segments, record_writer.is_some());
         let mut command = Command::new(ffmpeg_path());
         command
             .args(&args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if record_writer.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::inherit());
         hide_process_window(&mut command);
-        let child = command
+        let mut child = command
             .spawn()
             .map_err(|error| format!("não foi possível iniciar FFmpeg: {error}"))?;
+        if let (Some(writer), Some(stdout)) = (record_writer, child.stdout.take()) {
+            spawn_record_writer(stdout, writer);
+        }
         Ok(Self { child })
     }
 
@@ -763,20 +984,98 @@ impl HlsSink {
     }
 }
 
-/// Destino de gravação em disco de uma câmera.
-struct RecordTarget {
-    pattern: PathBuf,
+/// Escreve a gravação de uma câmera em arquivos MPEG-TS, um por janela de
+/// `segment_seconds`. TS pode ser concatenado byte a byte, então cada novo
+/// FFmpeg continua o arquivo da janela atual em vez de criar outro.
+struct RecordWriter {
+    dir: PathBuf,
+    stem: String,
     segment_seconds: u64,
+    window: Option<u64>,
+    file: Option<fs::File>,
 }
 
-/// Monta os argumentos do FFmpeg: sempre produz HLS ao vivo e, quando há
-/// `record`, adiciona uma segunda saída que grava segmentos MP4 por cópia
-/// (sem recodificar), reiniciando os timestamps a cada arquivo.
+impl RecordWriter {
+    fn new(dir: PathBuf, stem: String, segment_seconds: u64) -> Self {
+        Self {
+            dir,
+            stem,
+            segment_seconds: segment_seconds.max(1),
+            window: None,
+            file: None,
+        }
+    }
+
+    fn write(&mut self, chunk: &[u8]) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.write_at(now, chunk);
+    }
+
+    fn write_at(&mut self, now: u64, chunk: &[u8]) {
+        let window = now / self.segment_seconds;
+        if self.window != Some(window) {
+            self.open(window);
+        }
+        if let Some(file) = self.file.as_mut() {
+            if let Err(error) = std::io::Write::write_all(file, chunk) {
+                eprintln!("gravação: falha ao escrever {}: {error}", self.stem);
+                self.file = None;
+            }
+        }
+    }
+
+    fn open(&mut self, window: u64) {
+        self.window = Some(window);
+        self.file = None;
+        let start = (window * self.segment_seconds) as i64;
+        let Some(started) = chrono::TimeZone::timestamp_opt(&chrono::Local, start, 0).single()
+        else {
+            return;
+        };
+        let path = self.dir.join(format!(
+            "{}-{}.ts",
+            self.stem,
+            started.format("%Y%m%d-%H%M%S")
+        ));
+        match fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => {
+                println!("gravação: {}", path.display());
+                self.file = Some(file);
+            }
+            Err(error) => eprintln!("gravação: não foi possível abrir {}: {error}", path.display()),
+        }
+    }
+}
+
+/// Copia a saída de gravação do FFmpeg para `RecordWriter` numa thread própria.
+/// Mesmo sem conseguir gravar, a thread continua lendo, para o FFmpeg nunca
+/// travar com o pipe cheio e derrubar também o HLS ao vivo.
+fn spawn_record_writer(mut stdout: std::process::ChildStdout, mut writer: RecordWriter) {
+    std::thread::Builder::new()
+        .name("record-writer".into())
+        .spawn(move || {
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                match std::io::Read::read(&mut stdout, &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => writer.write(&buffer[..read]),
+                }
+            }
+        })
+        .expect("não foi possível iniciar a gravação");
+}
+
+/// Monta os argumentos do FFmpeg: sempre produz HLS ao vivo e, quando
+/// `record`, adiciona uma segunda saída em MPEG-TS por cópia (sem recodificar)
+/// enviada para stdout.
 fn build_ffmpeg_args(
     input: &str,
     playlist: &FsPath,
     hls_segments: &FsPath,
-    record: Option<&RecordTarget>,
+    record: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
     let common_input = [
@@ -816,23 +1115,9 @@ fn build_ffmpeg_args(
     args.push(playlist.as_os_str().to_os_string());
 
     // Saída 2 (opcional): gravação contínua em segmentos MP4.
-    if let Some(target) = record {
-        let record_head = ["-map", "0:v:0", "-an", "-c:v", "copy", "-f", "segment"];
-        args.extend(record_head.iter().map(OsString::from));
-        args.push(OsString::from("-segment_time"));
-        args.push(OsString::from(target.segment_seconds.to_string()));
-        let record_tail = [
-            "-segment_format",
-            "mp4",
-            "-segment_format_options",
-            "movflags=+frag_keyframe+empty_moov+default_base_moof",
-            "-reset_timestamps",
-            "1",
-            "-strftime",
-            "1",
-        ];
-        args.extend(record_tail.iter().map(OsString::from));
-        args.push(target.pattern.as_os_str().to_os_string());
+    if record {
+        let record_output = ["-map", "0:v:0", "-an", "-c:v", "copy", "-f", "mpegts", "pipe:1"];
+        args.extend(record_output.iter().map(OsString::from));
     }
 
     args
@@ -873,16 +1158,16 @@ impl Drop for HlsSink {
     }
 }
 
-/// Um arquivo `.mp4` gravado não é um segmento HLS temporário.
+/// Um arquivo `.ts` gravado fica na pasta da câmera, separado dos segmentos HLS.
 fn is_recording_file(path: &FsPath) -> bool {
-    path.extension().and_then(|value| value.to_str()) == Some("mp4")
+    path.extension().and_then(|value| value.to_str()) == Some("ts")
 }
 
 /// Nome de arquivo seguro para servir pela API: sem separadores de caminho e
-/// terminando em `.mp4`.
+/// terminando em `.ts`.
 fn is_safe_recording_name(name: &str) -> bool {
     !name.is_empty()
-        && name.ends_with(".mp4")
+        && name.ends_with(".ts")
         && !name.contains(['/', '\\'])
         && name != ".."
         && !name.contains('\0')
@@ -1316,9 +1601,13 @@ fn app(state: AppState) -> Router {
         .route("/cameras/{name}/audio.aac", get(live_audio))
         .route("/cameras/{name}/tracking", post(tracking_session))
         .route("/cameras/{name}/hls/{file}", get(hls_file))
+        .route("/cameras/{name}/settings", get(get_settings).put(update_settings))
+        .route("/cameras/{name}/ai/status", get(get_ai_status).put(put_ai_status))
         .route("/cameras/{name}/recordings", get(list_recordings))
         .route("/cameras/{name}/recordings/{file}", get(recording_file))
         .route("/cameras/{name}/ptz/{direction}", post(ptz))
+        .route("/cameras/{name}/home", post(set_home))
+        .route("/cameras/{name}/home/return", post(go_home))
         .with_state(state)
 }
 
@@ -1335,6 +1624,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let settings_path = Arc::new(
+        env::var_os("HORYS_SETTINGS_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config_path.with_file_name("horys-settings.json")),
+    );
+    let settings = Arc::new(Mutex::new(load_settings(&settings_path)));
     let cameras = Arc::new(load_cameras(config_path)?);
     let record = Arc::new(RecordConfig::from_env());
     match record.dir.as_ref() {
@@ -1360,6 +1655,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../live")),
         ),
         record,
+        settings,
+        settings_path,
+        ai_status: Arc::default(),
     };
     // Host de bind configurável: 127.0.0.1 (padrão, só local) ou 0.0.0.0 para
     // acesso pela rede (Ubuntu Server / app desktop remoto). A porta é fixa em
@@ -1456,41 +1754,51 @@ mod tests {
             "http://127.0.0.1:8790/cameras/Quintal/live.h264",
             FsPath::new("live/quintal/stream.m3u8"),
             FsPath::new("live/quintal/segment-%06d.ts"),
-            None,
+            false,
         );
         assert!(args.iter().any(|a| a == "hls"));
-        assert!(!args.iter().any(|a| a == "segment"));
+        assert!(!args.iter().any(|a| a == "mpegts"));
     }
 
     #[test]
     fn ffmpeg_args_add_recording_output_when_enabled() {
-        let target = RecordTarget {
-            pattern: PathBuf::from("rec/quintal/quintal-%Y%m%d-%H%M%S.mp4"),
-            segment_seconds: 3600,
-        };
         let args = build_ffmpeg_args(
             "http://127.0.0.1:8790/cameras/Quintal/live.h264",
             FsPath::new("live/quintal/stream.m3u8"),
             FsPath::new("live/quintal/segment-%06d.ts"),
-            Some(&target),
+            true,
         );
-        assert!(args.iter().any(|a| a == "segment"));
-        assert!(args.iter().any(|a| a == "3600"));
-        assert!(args.iter().any(|a| a == "-strftime"));
+        // Gravação vai para stdout em MPEG-TS, sem recodificar.
+        assert!(args.iter().any(|a| a == "mpegts"));
+        assert!(args.iter().any(|a| a == "pipe:1"));
         // Mantém a saída HLS ao vivo além da gravação.
         assert!(args.iter().any(|a| a == "hls"));
-        assert!(
-            args.iter()
-                .any(|a| a.to_string_lossy().ends_with("quintal-%Y%m%d-%H%M%S.mp4"))
-        );
+    }
+
+    #[test]
+    fn record_writer_keeps_one_file_per_window() {
+        let dir = std::env::temp_dir().join(format!("horys-rec-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut writer = RecordWriter::new(dir.clone(), "quintal".into(), 3600);
+        let now = 1_728_000_000;
+        writer.write_at(now, b"primeiro ");
+        // Simula reinício do FFmpeg na mesma janela: o escritor reabre o mesmo
+        // arquivo e continua do ponto em que parou.
+        writer = RecordWriter::new(dir.clone(), "quintal".into(), 3600);
+        writer.write_at(now + 60, b"segundo");
+        let files: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(files[0].path()).unwrap(), b"primeiro segundo");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn recording_names_reject_path_traversal() {
-        assert!(is_safe_recording_name("quintal-20261024-120000.mp4"));
-        assert!(!is_safe_recording_name("../secrets.mp4"));
-        assert!(!is_safe_recording_name("sub/dir.mp4"));
-        assert!(!is_safe_recording_name("sub\\dir.mp4"));
+        assert!(is_safe_recording_name("quintal-20261024-120000.ts"));
+        assert!(!is_safe_recording_name("../secrets.ts"));
+        assert!(!is_safe_recording_name("sub/dir.ts"));
+        assert!(!is_safe_recording_name("sub\\dir.ts"));
+        assert!(!is_safe_recording_name("quintal.mp4"));
         assert!(!is_safe_recording_name("stream.m3u8"));
         assert!(!is_safe_recording_name(".."));
         assert!(!is_safe_recording_name(""));

@@ -57,7 +57,10 @@ class Detector:
             raise ValueError(f'Saída incompatível com YOLOX COCO: {output.shape}')
         # COCO class zero is person. Preserve low confidence boxes for ByteTrack.
         scores = output[:, 4] * output[:, 5]
-        keep = np.flatnonzero(np.isfinite(output).all(axis=1) & (scores > 0.1))
+        # Drop boxes the model thinks are some other object (bottle, chair...)
+        # even when the person score alone would pass.
+        is_person = output[:, 5:].argmax(axis=1) == 0
+        keep = np.flatnonzero(np.isfinite(output).all(axis=1) & is_person & (scores > 0.1))
         raw = output[keep]
         centers = (raw[:, :2] + self.grid[keep]) * self.strides[keep]
         sizes = np.exp(np.clip(raw[:, 2:4], -16, 16)) * self.strides[keep]
@@ -79,9 +82,9 @@ class Detector:
 class Tracker:
     def __init__(self):
         # library scales lost_track_buffer by fps/30: 30 -> 1 second at 10fps.
-        self.tracker = sv.ByteTrack(track_activation_threshold=0.4,
+        self.tracker = sv.ByteTrack(track_activation_threshold=0.5,
                                     lost_track_buffer=30, frame_rate=10,
-                                    minimum_consecutive_frames=2)
+                                    minimum_consecutive_frames=3)
         self.last = time.monotonic()
         self.generation = 0
 

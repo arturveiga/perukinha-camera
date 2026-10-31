@@ -7,7 +7,6 @@
 
 mod ai;
 mod provisioning;
-use chrono::Timelike;
 
 use std::{
     collections::HashMap,
@@ -26,7 +25,48 @@ use std::{
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
 
-const API: &str = "http://127.0.0.1:8790";
+/// Endereço do horys-server. O servidor fica sempre ligado na máquina remota
+/// (acessada por SSH); `HORYS_SERVER_URL` ou `server_url` nas configurações
+/// trocam o destino. Só um endereço local faz o app iniciar servidor próprio.
+const DEFAULT_SERVER: &str = "http://192.168.68.115:8790";
+static API_URL: std::sync::RwLock<&'static str> = std::sync::RwLock::new(DEFAULT_SERVER);
+
+fn api() -> &'static str {
+    *API_URL.read().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Troca o destino em tempo de execução. O endereço é vazado de propósito:
+/// trocas são raras (uma por abertura do app) e isso evita clonar `&'static str`
+/// nos pontos de chamada.
+fn set_api_url(url: &str) {
+    let url: &'static str = Box::leak(url.to_string().into_boxed_str());
+    *API_URL.write().unwrap_or_else(|error| error.into_inner()) = url;
+}
+
+/// Aceita só o IP (`192.168.68.112`), IP com porta ou URL completa. Sem porta,
+/// usa a 8790 do servidor.
+fn normalize_server(input: &str) -> String {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_SERVER.into();
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let host = with_scheme.split("://").nth(1).unwrap_or_default();
+    if host.contains(':') {
+        with_scheme
+    } else {
+        format!("{with_scheme}:8790")
+    }
+}
+
+fn server_is_local() -> bool {
+    let url = api();
+    url.contains("://127.0.0.1") || url.contains("://localhost")
+}
 const FRAME_WIDTH: usize = 640;
 const FRAME_HEIGHT: usize = 360;
 const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 4;
@@ -47,6 +87,8 @@ struct CameraStatus {
 struct Settings {
     recording_dir: PathBuf,
     #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
     ai: HashMap<String, ai::Config>,
 }
 
@@ -54,6 +96,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             ai: HashMap::new(),
+            server_url: None,
             recording_dir: user_home()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("Horys Camera")
@@ -85,18 +128,28 @@ struct HorysApp {
     frames: Arc<Mutex<HashMap<String, DecodedFrame>>>,
     camera_rx: Option<Receiver<Result<Vec<CameraInfo>, String>>>,
     ptz: ai::PtzClient,
+    ai_sync: ai::Sync,
     last_manual: Instant,
     last_refresh: Instant,
     status_line: String,
     active_ptz: Option<(String, &'static str)>,
+    /// Texto da janela que pergunta o IP do servidor. Enquanto existir, nada
+    /// é conectado nem iniciado.
+    server_prompt: Option<String>,
 }
 
 impl HorysApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_visuals(&cc.egui_ctx);
         let settings = load_settings();
+        let url = std::env::var("HORYS_SERVER_URL")
+            .ok()
+            .or_else(|| settings.server_url.clone())
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER.into());
+        set_api_url(url.trim().trim_end_matches('/'));
         let _ = fs::create_dir_all(&settings.recording_dir);
-        let mut app = Self {
+        let app = Self {
             provisioning: provisioning::Provisioning::default(),
             settings,
             cameras: HashMap::new(),
@@ -107,21 +160,76 @@ impl HorysApp {
             frames: Arc::new(Mutex::new(HashMap::new())),
             camera_rx: None,
             ptz: ai::PtzClient::new(),
+            ai_sync: {
+                let ctx = cc.egui_ctx.clone();
+                ai::Sync::new(move || ctx.request_repaint())
+            },
             last_manual: Instant::now(),
             last_refresh: Instant::now() - Duration::from_secs(10),
             status_line: "Iniciando serviço local…".into(),
             active_ptz: None,
+            server_prompt: Some(api().to_string()),
         };
-        app.restart_server();
         app
     }
 
+    /// Janela de abertura: pergunta o IP e só então conecta ou sobe o servidor.
+    fn show_server_prompt(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |_| {});
+        let mut connect = false;
+        if let Some(text) = self.server_prompt.as_mut() {
+            egui::Window::new("Servidor do Horys")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("IP do servidor (porta 8790 se não informar):");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text).hint_text("192.168.68.112"),
+                    );
+                    field.request_focus();
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    connect = ui.button("Conectar").clicked() || enter;
+                });
+        }
+        if connect {
+            self.confirm_server();
+        }
+    }
+
+    fn confirm_server(&mut self) {
+        let Some(text) = self.server_prompt.take() else {
+            return;
+        };
+        let url = normalize_server(&text);
+        set_api_url(&url);
+        self.settings.server_url = Some(url);
+        save_settings(&self.settings);
+        self.restart_server();
+    }
+
     fn restart_server(&mut self) {
-        self.stop_all_tracking();
+        self.stop_manual_ptz();
         self.stop_audio();
         if let Some(mut child) = self.server.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // Servidor remoto ou já ouvindo localmente: usa ele em vez de abrir
+        // um segundo, que brigaria pelas câmeras.
+        if !server_is_local() {
+            self.status_line = format!("Usando servidor {}", api());
+            self.last_refresh = Instant::now() - Duration::from_secs(10);
+            return;
+        }
+        if minreq::get(format!("{}/health", api()))
+            .with_timeout(1)
+            .send()
+            .is_ok_and(|response| response.status_code == 200)
+        {
+            self.status_line = "Usando serviço já ativo".into();
+            self.last_refresh = Instant::now() - Duration::from_secs(10);
+            return;
         }
         let _ = fs::create_dir_all(&self.settings.recording_dir);
         match find_server_binary() {
@@ -155,7 +263,7 @@ impl HorysApp {
             let (tx, rx) = mpsc::channel();
             let repaint = ctx.clone();
             thread::spawn(move || {
-                let result = minreq::get(format!("{API}/api/cameras"))
+                let result = minreq::get(format!("{}/api/cameras", api()))
                     .with_timeout(1)
                     .send()
                     .map_err(|e| e.to_string())
@@ -173,11 +281,12 @@ impl HorysApp {
             Ok(list) => list,
             Err(_) => {
                 self.status_line = "Serviço indisponível".into();
-                self.stop_all_tracking();
+                self.stop_manual_ptz();
                 return;
             }
         };
         self.order = list.iter().map(|camera| camera.name.clone()).collect();
+        self.ai_sync.set_cameras(&self.order);
         for info in list {
             let name = info.name.clone();
             let view = self
@@ -205,16 +314,6 @@ impl HorysApp {
                 continue;
             }
             if let Some(view) = self.cameras.get_mut(&camera) {
-                let config = self.settings.ai.entry(camera.clone()).or_default();
-                if view.ai.epoch.is_some() && config.allowed(chrono::Local::now().hour() as u8) {
-                    if let Some(engine) = &mut view.ai.engine {
-                        engine.submit(ai::Input {
-                            rgba: frame.rgba.clone(),
-                            captured: frame.captured,
-                            zones: config.zones.clone(),
-                        });
-                    }
-                }
                 let image =
                     ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], &frame.rgba);
                 match &mut view.texture {
@@ -239,7 +338,7 @@ impl HorysApp {
         });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Gerar QR code / configurar câmera").clicked() {
-                self.stop_all_tracking();
+                self.stop_manual_ptz();
                 self.provisioning.open = true;
             }
             if ui.button("PARAR TODAS AS CÂMERAS").clicked() {
@@ -292,7 +391,7 @@ impl HorysApp {
                         let b = track.bbox;
                         let area =
                             egui::Rect::from_min_max(to_screen(b[0], b[1]), to_screen(b[2], b[3]));
-                        let color = if view.ai.controller.target == Some(track.id) {
+                        let color = if view.ai.target == Some(track.id) {
                             egui::Color32::YELLOW
                         } else {
                             egui::Color32::GREEN
@@ -332,20 +431,10 @@ impl HorysApp {
                                         config.zones.push(zone);
                                     }
                                     view.ai.editing_zone = false;
+                                    self.ai_sync.save_config(name, config);
                                     save_settings(&self.settings);
                                 } else {
                                     view.ai.zone_start = Some(point);
-                                }
-                            } else if view.ai.engine.is_some() {
-                                if let Some(track) = view.ai.tracks.iter().find(|t| {
-                                    point[0] >= t.bbox[0]
-                                        && point[0] <= t.bbox[2]
-                                        && point[1] >= t.bbox[1]
-                                        && point[1] <= t.bbox[3]
-                                }) {
-                                    view.ai.controller.pin(track.id);
-                                } else {
-                                    clicked = true;
                                 }
                             } else {
                                 clicked = true;
@@ -444,6 +533,26 @@ impl HorysApp {
                     ui.end_row();
                 });
             ui.label("Teclado: setas para mover, espaço para parar");
+            let config = self.settings.ai.entry(name.to_string()).or_default();
+            if ui
+                .checkbox(&mut config.return_home, "Posição padrão (voltar aqui ao perder a pessoa)")
+                .changed()
+            {
+                if config.return_home {
+                    // Marcar o check grava a posição atual como padrão.
+                    let url = format!("{}/cameras/{}/home", api(), percent_encode(name));
+                    thread::spawn(move || {
+                        let _ = minreq::post(url).with_timeout(2).send();
+                    });
+                    self.status_line = "Posição padrão salva".into();
+                }
+                self.ai_sync.save_config(name, config);
+                save_settings(&self.settings);
+            }
+            if ui.button("Voltar ao padrão agora").clicked() {
+                ai::return_home(name);
+                self.status_line = "Voltando à posição padrão".into();
+            }
         });
 
         let keyboard_direction = ui.input(|input| {
@@ -462,81 +571,76 @@ impl HorysApp {
         if !ui.ctx().wants_keyboard_input() {
             wanted = wanted.or(keyboard_direction);
         }
-        stop |= ui.input(|input| input.key_pressed(egui::Key::Space) || !input.focused);
-        if stop {
-            self.disable_tracking(name, "Parada manual");
-            self.ptz.send(name, "stop", None, 0);
+        stop |= ui.input(|input| input.key_pressed(egui::Key::Space));
+        if !ui.input(|input| input.focused) {
+            // Losing window focus only halts manual PTZ; AI tracking stays on.
+            if self.active_ptz.take().is_some() {
+                self.ptz.send(name, "stop", 0);
+            }
+        } else if stop {
+            // O PTZ manual troca o epoch no servidor; a IA de lá pausa sozinha.
+            self.ptz.send(name, "stop", 0);
             self.active_ptz = None;
         } else if let Some(direction) = wanted {
-            self.disable_tracking(name, "Controle manual");
             if self.active_ptz.as_ref().map(|(c, d)| (c.as_str(), *d)) != Some((name, direction))
                 || self.last_manual.elapsed() >= Duration::from_millis(100)
             {
-                self.ptz.send(name, direction, None, 200);
+                self.ptz.send(name, direction, 200);
                 self.last_manual = Instant::now();
                 self.active_ptz = Some((name.to_string(), direction));
             }
         } else if self.active_ptz.take().is_some() {
-            self.ptz.send(name, "stop", None, 0);
+            self.ptz.send(name, "stop", 0);
         }
     }
 
     fn disable_tracking(&mut self, name: &str, reason: &str) {
+        self.ai_sync.set_enabled(name, false);
+        self.ptz.send(name, "stop", 0);
+        audit(name, "stop", reason);
         if let Some(view) = self.cameras.get_mut(name) {
-            if view.ai.engine.take().is_some() {
-                self.ptz.send(name, "stop", None, 0);
-                audit(name, "stop", reason);
-            }
-            view.ai.epoch = None;
+            view.ai.enabled = false;
             view.ai.tracks.clear();
-            view.ai.controller = ai::Controller::default();
-            view.ai.moving_until = None;
             view.ai.status = reason.into();
         }
     }
 
+    /// "PARAR TODAS": desliga a IA no servidor e para todos os motores.
     fn stop_all_tracking(&mut self) {
         let names: Vec<_> = self.cameras.keys().cloned().collect();
         for name in names {
             self.disable_tracking(&name, "IA desligada");
-            self.ptz.send(&name, "stop", None, 0);
         }
         self.active_ptz = None;
     }
 
+    fn stop_manual_ptz(&mut self) {
+        if let Some((name, _)) = self.active_ptz.take() {
+            self.ptz.send(&name, "stop", 0);
+        }
+    }
+
     fn tracking_controls(&mut self, ui: &mut egui::Ui, name: &str) {
-        let mut enabled = self.cameras[name].ai.engine.is_some();
+        let mut enabled = self.cameras[name].ai.enabled;
         if ui
-            .checkbox(&mut enabled, "Acompanhar pessoa — IA local")
+            .checkbox(&mut enabled, "Acompanhar pessoa — IA no servidor")
             .changed()
         {
             if enabled {
-                match ai::Engine::start(name.to_string()) {
-                    Ok(engine) => {
-                        let state = &mut self.cameras.get_mut(name).unwrap().ai;
-                        state.engine = Some(engine);
-                        state.started = Instant::now();
-                        state.last_result = Instant::now();
-                        state.status = "Carregando detector local…".into();
-                        audit(name, "start", "ativado pelo usuário");
-                    }
-                    Err(error) => self.cameras.get_mut(name).unwrap().ai.status = error,
-                }
+                self.ai_sync.set_enabled(name, true);
+                let state = &mut self.cameras.get_mut(name).unwrap().ai;
+                state.enabled = true;
+                state.status = "Ativando IA no servidor…".into();
+                audit(name, "start", "ativado pelo usuário");
             } else {
                 self.disable_tracking(name, "IA desligada");
             }
         }
         ui.label(&self.cameras[name].ai.status);
-        ui.horizontal(|ui| {
-            if ui.button("Liberar alvo fixo").clicked() {
-                self.cameras.get_mut(name).unwrap().ai.controller = ai::Controller::default();
-            }
-            if ui.button("Parada de emergência").clicked() {
-                self.disable_tracking(name, "Parada de emergência");
-                self.ptz.send(name, "stop", None, 0);
-            }
-        });
-        ui.label("Clique em uma caixa para fixar a pessoa. PTZ manual desliga o acompanhamento.");
+        if ui.button("Parada de emergência").clicked() {
+            self.disable_tracking(name, "Parada de emergência");
+        }
+        ui.label("A IA roda no servidor, mesmo com o desktop fechado. PTZ manual pausa a IA por 20 s.");
         let mut changed = false;
         let mut add_zone = false;
         ui.collapsing("Limites, privacidade e horários", |ui| {
@@ -580,102 +684,32 @@ impl HorysApp {
             }
         });
         if changed {
-            self.disable_tracking(name, "Configuração alterada; reative a IA");
+            self.ai_sync.save_config(name, &self.settings.ai[name]);
             save_settings(&self.settings);
         }
         if add_zone {
-            self.disable_tracking(name, "Selecione dois cantos da zona privada");
             let state = &mut self.cameras.get_mut(name).unwrap().ai;
             state.editing_zone = true;
             state.zone_start = None;
         }
     }
 
+    /// Aplica o que a thread de sincronização leu do servidor.
     fn update_tracking(&mut self) {
-        let now = Instant::now();
-        let mut failed = Vec::new();
-        for (name, view) in &mut self.cameras {
-            let state = &mut view.ai;
-            let Some(engine) = state.engine.as_ref() else {
-                continue;
-            };
-            let config = self.settings.ai.entry(name.clone()).or_default();
-            let allowed = config.allowed(chrono::Local::now().hour() as u8);
-            while let Ok(event) = engine.events.try_recv() {
-                match event {
-                    ai::Event::Ready(epoch, provider) => {
-                        state.epoch = Some(epoch);
-                        state.status = format!("Detector pronto ({provider})");
-                        state.last_result = now;
-                    }
-                    ai::Event::Error(error) => {
-                        failed.push((name.clone(), error));
-                    }
-                    ai::Event::Frame {
-                        tracks,
-                        inference_ms,
-                        captured,
-                    } => {
-                        if captured.elapsed() > Duration::from_millis(250) || !allowed {
-                            continue;
-                        }
-                        state.last_result = captured;
-                        state.tracks = tracks;
-                        let direction = state.controller.update(&state.tracks, now, config);
-                        if let Some(direction) = direction {
-                            self.ptz.send(name, direction, state.epoch, config.pulse_ms);
-                            state.moving_until = Some(now + Duration::from_millis(config.pulse_ms));
-                        } else if !state.controller.visible(&state.tracks)
-                            && state.moving_until.take().is_some()
-                        {
-                            self.ptz.send(name, "stop", state.epoch, 0);
-                        }
-                        state.status = format!(
-                            "{} pessoa(s) · {:.0} ms · {}",
-                            state.tracks.len(),
-                            inference_ms,
-                            if state.moving_until.is_some_and(|until| until > now) {
-                                "IA movendo a câmera"
-                            } else if state.controller.visible(&state.tracks) {
-                                "Alvo acompanhado"
-                            } else {
-                                "Procurando alvo"
-                            }
-                        );
-                    }
-                }
+        while let Ok((name, remote, status)) = self.ai_sync.latest.try_recv() {
+            if let Some(view) = self.cameras.get_mut(&name) {
+                view.ai.apply(remote.ai_tracking, status);
             }
-            if view.info.status.state != "streaming" {
-                failed.push((name.clone(), "Câmera desconectada".into()));
+            if self.settings.ai.get(&name) != Some(&remote.config) {
+                self.settings.ai.insert(name, remote.config);
+                save_settings(&self.settings);
             }
-            if !allowed || state.last_result.elapsed() > Duration::from_millis(250) {
-                if state.moving_until.take().is_some() {
-                    self.ptz.send(name, "stop", state.epoch, 0);
-                }
-                state.tracks.clear();
-                if !allowed {
-                    state.status = "Fora do horário de acompanhamento".into();
-                    state.last_result = now;
-                } else if state.epoch.is_some() {
-                    state.status = "Aguardando imagem recente".into();
-                }
-            }
-            if (state.epoch.is_none() && state.started.elapsed() > Duration::from_secs(30))
-                || (allowed
-                    && state.epoch.is_some()
-                    && state.last_result.elapsed() > Duration::from_secs(5))
-            {
-                failed.push((name.clone(), "IA pausada: sem resultado recente".into()));
-            }
-        }
-        for (name, error) in failed {
-            self.disable_tracking(&name, &error);
         }
     }
 
     fn start_audio(&mut self, name: &str) {
         self.stop_audio();
-        let url = format!("{API}/cameras/{}/audio.aac", percent_encode(name));
+        let url = format!("{}/cameras/{}/audio.aac", api(), percent_encode(name));
         let mut command = Command::new(ffplay_path());
         command
             .args([
@@ -715,7 +749,8 @@ impl HorysApp {
 
 impl Drop for HorysApp {
     fn drop(&mut self) {
-        self.stop_all_tracking();
+        // A IA continua no servidor; só o PTZ manual para junto com o app.
+        self.stop_manual_ptz();
         self.stop_audio();
         if let Some(mut child) = self.server.take() {
             let _ = child.kill();
@@ -726,6 +761,10 @@ impl Drop for HorysApp {
 
 impl eframe::App for HorysApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.server_prompt.is_some() {
+            self.show_server_prompt(ctx);
+            return;
+        }
         self.refresh_cameras(ctx);
         self.receive_frames(ctx);
         self.update_tracking();
@@ -738,10 +777,8 @@ impl eframe::App for HorysApp {
             self.status_line =
                 "Áudio indisponível: a câmera não entregou um fluxo reproduzível".into();
         }
-        if !ctx.input(|input| input.focused)
-            && (self.active_ptz.is_some() || self.cameras.values().any(|v| v.ai.engine.is_some()))
-        {
-            self.stop_all_tracking();
+        if !ctx.input(|input| input.focused) {
+            self.stop_manual_ptz();
         }
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
         self.provisioning.show(ctx);
@@ -750,7 +787,7 @@ impl eframe::App for HorysApp {
                 if let Some(selected) = self.selected.clone() {
                     if ui.button("Voltar para a grade").clicked() {
                         if self.active_ptz.take().is_some() {
-                            self.ptz.send(&selected, "stop", None, 0);
+                            self.ptz.send(&selected, "stop", 0);
                         }
                         self.selected = None;
                         return;
@@ -805,7 +842,7 @@ fn spawn_decoder(
 ) {
     thread::spawn(move || {
         loop {
-            let url = format!("{API}/cameras/{}/live.h264", percent_encode(&camera));
+            let url = format!("{}/cameras/{}/live.h264", api(), percent_encode(&camera));
             let mut command = Command::new(ffmpeg_path());
             command
                 .args([

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 horys-core = { path = "../horys-core" }
 horys-pppp = { path = "../horys-pppp" }
 serde.workspace = true

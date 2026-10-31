@@ -4,8 +4,9 @@ const grid = document.querySelector('#grid');
 const summary = document.querySelector('#summary');
 const selectedName = document.querySelector('#selectedName');
 const recList = document.querySelector('#recList');
+const aiToggle = document.querySelector('#aiToggle');
 
-let cameras = [];      // [{name, status, hls_ready}]
+let cameras = [];      // [{name, status, hls_ready, ai_tracking}]
 let selected = null;   // nome da câmera selecionada
 let cards = new Map(); // nome -> {card, video, hls, attached}
 
@@ -37,16 +38,19 @@ function ensureCard(name) {
   card.innerHTML = `
     <video muted autoplay playsinline></video>
     <div class="empty">Aguardando vídeo</div>
+    <button class="fullscreen" type="button" title="Tela cheia" aria-label="Tela cheia">⛶</button>
     <div class="meta">
       <b class="name"></b>
       <span class="state"><i></i><em></em></span>
     </div>`;
   card.querySelector('.name').textContent = name;
   card.onclick = () => select(name);
+  card.ondblclick = () => toggleFullscreen(card);
+  card.querySelector('.fullscreen').onclick = (e) => { e.stopPropagation(); toggleFullscreen(card); };
   grid.append(card);
   const video = card.querySelector('video');
   video.addEventListener('timeupdate', () => { card.querySelector('.empty').hidden = true; });
-  const entry = { card, video, hls: null, attached: false };
+  const entry = { card, video, hls: null, attached: false, aiTracking: false };
   cards.set(name, entry);
   return entry;
 }
@@ -77,12 +81,52 @@ function attachStream(entry, name) {
   }
 }
 
+function toggleFullscreen(card) {
+  if (document.fullscreenElement === card) {
+    document.exitFullscreen().catch(() => {});
+  } else {
+    card.requestFullscreen().catch(() => {});
+  }
+}
+
+function renderAiToggle() {
+  const entry = selected && cards.get(selected);
+  const on = Boolean(entry && entry.aiTracking);
+  aiToggle.disabled = !entry;
+  setHome.disabled = goHome.disabled = !entry;
+  aiToggle.setAttribute('aria-pressed', String(on));
+  aiToggle.textContent = on ? 'IA ligada' : 'IA desligada';
+  aiToggle.classList.toggle('on', on);
+}
+
 function select(name) {
   selected = name;
   cards.forEach((entry, key) => entry.card.classList.toggle('selected', key === name));
   selectedName.textContent = name;
+  renderAiToggle();
   loadRecordings();
 }
+
+// Salva a preferência de IA no servidor. Só troca o estado visual depois que
+// o servidor confirma, para não mostrar "ligada" quando nada foi gravado.
+aiToggle.onclick = async () => {
+  if (!selected) return;
+  const entry = cards.get(selected);
+  const next = !entry.aiTracking;
+  aiToggle.disabled = true;
+  try {
+    const r = await fetch(`/cameras/${enc(selected)}/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ai_tracking: next }),
+    });
+    if (!r.ok) throw new Error();
+    entry.aiTracking = next;
+  } catch (_) {
+    summary.textContent = 'Não foi possível salvar a configuração de IA';
+  }
+  renderAiToggle();
+};
 
 async function refresh() {
   let list;
@@ -101,9 +145,11 @@ async function refresh() {
     const stateEl = entry.card.querySelector('.state');
     stateEl.className = 'state' + (cls ? ' ' + cls : '');
     entry.card.querySelector('.state em').textContent = stateLabel(cam.status, cam.hls_ready);
+    entry.aiTracking = Boolean(cam.ai_tracking);
     if (cls === 'online') online++;
     if (cam.hls_ready) attachStream(entry, cam.name);
   }
+  renderAiToggle();
   summary.textContent = `${online} de ${cameras.length} ao vivo`;
   if (selected === null && cameras.length) select(cameras[0].name);
 }
@@ -123,6 +169,23 @@ document.querySelectorAll('[data-dir]').forEach((b) => {
   b.onpointerleave = (e) => { if (e.buttons) stop(e); };
 });
 window.addEventListener('blur', () => { ptz('stop').catch(() => {}); });
+
+// ---- Posição padrão ----
+// A IA volta sozinha para essa posição após 30 s sem encontrar ninguém.
+const setHome = document.querySelector('#setHome');
+const goHome = document.querySelector('#goHome');
+async function homeAction(path, okText) {
+  if (!selected) return;
+  try {
+    const r = await fetch(`/cameras/${enc(selected)}/${path}`, { method: 'POST' });
+    if (!r.ok) throw new Error();
+    summary.textContent = okText;
+  } catch (_) {
+    summary.textContent = 'Não foi possível acessar a posição padrão';
+  }
+}
+setHome.onclick = () => homeAction('home', 'Posição padrão salva');
+goHome.onclick = () => homeAction('home/return', 'Voltando à posição padrão');
 
 // ---- Gravações ----
 function fmtTime(unix) {

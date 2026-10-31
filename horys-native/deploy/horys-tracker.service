@@ -1,0 +1,22 @@
+[Unit]
+Description=Horys Camera - acompanhamento de pessoas (IA local)
+After=horys-server.service
+Wants=horys-server.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=horys
+Group=horys
+WorkingDirectory=/opt/horys/ai
+ExecStart=/opt/horys/ai/.venv/bin/python -u /opt/horys/ai/tracker.py
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

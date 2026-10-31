@@ -24,12 +24,17 @@
         <small>CÂMERA SELECIONADA</small>
         <h2 id="selectedName">—</h2>
       </div>
+      <button id="aiToggle" class="ai-toggle" type="button" aria-pressed="false" disabled>IA desligada</button>
       <div class="ptz" aria-label="Controle PTZ">
         <button data-dir="up" title="Cima">↑</button>
         <button data-dir="left" title="Esquerda">←</button>
         <button data-dir="stop" title="Parar">■</button>
         <button data-dir="right" title="Direita">→</button>
         <button data-dir="down" title="Baixo">↓</button>
+      </div>
+      <div class="home-actions">
+        <button id="setHome" class="ghost" type="button" disabled>Definir posição padrão</button>
+        <button id="goHome" class="ghost" type="button" disabled>Voltar ao padrão</button>
       </div>
     </section>
 
