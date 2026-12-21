@@ -32,6 +32,13 @@ class TrackingTests(unittest.TestCase):
         recovered = tracker.update(detections(x=108), now+0.8)
         self.assertEqual(recovered.tracker_id.tolist(), [identity])
 
+    def test_tracks_at_slow_frame_rate(self):
+        # Busy server: ~3 inferences per second must still confirm a person.
+        tracker = Tracker()
+        now = time.monotonic()
+        counts = [len(tracker.update(detections(), now + i * 0.3)) for i in range(4)]
+        self.assertGreater(counts[-1], 0)
+
     def test_identity_not_reused_after_stall(self):
         tracker = Tracker()
         now = time.monotonic()
@@ -40,7 +47,7 @@ class TrackingTests(unittest.TestCase):
             result = tracker.update(detections(), now+i/10)
             if len(result): old = result.tracker_id[0]
         for i in range(5):
-            result = tracker.update(detections(), now+3+i/10)
+            result = tracker.update(detections(), now+5+i/10)
         self.assertNotEqual(old, result.tracker_id[0])
 
     def test_partial_frame_and_invalid_mask_are_rejected(self):

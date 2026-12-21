@@ -8,7 +8,9 @@ pub struct PulseGuard {
 }
 
 impl PulseGuard {
-    pub fn start(&mut self, now: Instant, millis: u64, automatic: bool) -> bool {
+    /// `homing`: pulso de retorno à posição padrão, que precisa da duração
+    /// exata do movimento original (inclusive cortes curtos e PTZ manual longo).
+    pub fn start(&mut self, now: Instant, millis: u64, automatic: bool, homing: bool) -> bool {
         // A pulse consists of direction + stop. Two pulses/s = four commands/s.
         if automatic
             && (self.stop_at.is_some()
@@ -18,7 +20,12 @@ impl PulseGuard {
         {
             return false;
         }
-        self.stop_at = Some(now + Duration::from_millis(millis.clamp(80, 200)));
+        let millis = if homing {
+            millis.clamp(20, 10_000)
+        } else {
+            millis.clamp(80, 200)
+        };
+        self.stop_at = Some(now + Duration::from_millis(millis));
         if automatic {
             self.last_pulse = Some(now);
         }
@@ -41,11 +48,11 @@ mod tests {
     fn stalled_client_cannot_extend_pulse_or_exceed_rate() {
         let t = Instant::now();
         let mut guard = PulseGuard::default();
-        assert!(guard.start(t, 5000, true));
-        assert!(!guard.start(t + Duration::from_millis(50), 150, true));
+        assert!(guard.start(t, 5000, true, false));
+        assert!(!guard.start(t + Duration::from_millis(50), 150, true, false));
         assert!(guard.stop_due(t + Duration::from_millis(200)));
         guard.stopped();
-        assert!(!guard.start(t + Duration::from_millis(300), 150, true));
-        assert!(guard.start(t + Duration::from_millis(550), 150, true));
+        assert!(!guard.start(t + Duration::from_millis(300), 150, true, false));
+        assert!(guard.start(t + Duration::from_millis(550), 150, true, false));
     }
 }

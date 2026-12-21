@@ -27,3 +27,7 @@ tmp/
 **/ai/models/
 **/target-updated/
 **/release-updated/
+**/target-new/
+
+# Fotos de referência da posição padrão (imagens das câmeras)
+**/ai/home/

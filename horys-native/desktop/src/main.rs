@@ -3,9 +3,11 @@
 //! A interface e a renderização são nativas (egui). O FFmpeg decodifica o
 //! H.264 vindo do horys-server para RGBA; nenhum WebView é usado.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod ai;
+#[cfg(windows)]
+mod operations;
 mod provisioning;
 
 use std::{
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize};
 /// Endereço do horys-server. O servidor fica sempre ligado na máquina remota
 /// (acessada por SSH); `HORYS_SERVER_URL` ou `server_url` nas configurações
 /// trocam o destino. Só um endereço local faz o app iniciar servidor próprio.
-const DEFAULT_SERVER: &str = "http://192.168.68.115:8790";
+const DEFAULT_SERVER: &str = "http://192.168.68.114:8790";
 static API_URL: std::sync::RwLock<&'static str> = std::sync::RwLock::new(DEFAULT_SERVER);
 
 fn api() -> &'static str {
@@ -43,7 +45,7 @@ fn set_api_url(url: &str) {
     *API_URL.write().unwrap_or_else(|error| error.into_inner()) = url;
 }
 
-/// Aceita só o IP (`192.168.68.112`), IP com porta ou URL completa. Sem porta,
+/// Aceita só o IP (`192.168.68.114`), IP com porta ou URL completa. Sem porta,
 /// usa a 8790 do servidor.
 fn normalize_server(input: &str) -> String {
     let trimmed = input.trim().trim_end_matches('/');
@@ -118,6 +120,8 @@ struct CameraView {
 }
 
 struct HorysApp {
+    #[cfg(windows)]
+    operations: operations::Panel,
     provisioning: provisioning::Provisioning,
     settings: Settings,
     cameras: HashMap<String, CameraView>,
@@ -150,6 +154,8 @@ impl HorysApp {
         set_api_url(url.trim().trim_end_matches('/'));
         let _ = fs::create_dir_all(&settings.recording_dir);
         let app = Self {
+            #[cfg(windows)]
+            operations: Default::default(),
             provisioning: provisioning::Provisioning::default(),
             settings,
             cameras: HashMap::new(),
@@ -185,7 +191,7 @@ impl HorysApp {
                 .show(ctx, |ui| {
                     ui.label("IP do servidor (porta 8790 se não informar):");
                     let field = ui.add(
-                        egui::TextEdit::singleline(text).hint_text("192.168.68.112"),
+                        egui::TextEdit::singleline(text).hint_text("192.168.68.114"),
                     );
                     field.request_focus();
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -331,6 +337,8 @@ impl HorysApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        #[cfg(windows)]
+        self.operations.show(ui);
         ui.horizontal(|ui| {
             ui.heading("Horys Camera");
             ui.separator();

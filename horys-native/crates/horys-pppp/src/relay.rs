@@ -514,6 +514,20 @@ impl RelayTransport {
         })
     }
 
+    /// Uses explicit discovery servers instead of an encoded `InitString`.
+    /// Lets tests point the transport at a local fake camera.
+    pub fn with_discovery_servers(
+        connect_key: impl Into<String>,
+        discovery_servers: Vec<SocketAddrV4>,
+    ) -> Self {
+        Self {
+            connect_key: connect_key.into(),
+            discovery_servers,
+            session: None,
+            channels: std::array::from_fn(|_| ChannelState::default()),
+        }
+    }
+
     pub fn read_any(&mut self, output: &mut [u8]) -> Result<(u8, usize), TransportError> {
         self.poll_any(output, Duration::from_secs(30))?
             .ok_or_else(|| TransportError::Other("timeout lendo sessão relay".into()))

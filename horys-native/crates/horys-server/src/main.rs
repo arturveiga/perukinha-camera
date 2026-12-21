@@ -27,7 +27,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -64,6 +64,9 @@ struct CameraSettings {
     largest: bool,
     /// Ao perder a pessoa por 30 s, volta para a posição padrão.
     return_home: bool,
+    /// Quando a posição padrão foi marcada (ms desde 1970; 0 = nunca). O
+    /// horys-tracker tira a foto de referência quando este valor muda.
+    home_set_at: u64,
 }
 impl Default for CameraSettings {
     fn default() -> Self {
@@ -78,6 +81,7 @@ impl Default for CameraSettings {
             invert_y: false,
             largest: false,
             return_home: false,
+            home_set_at: 0,
         }
     }
 }
@@ -170,12 +174,16 @@ struct CameraConfig {
 
 struct CameraSession {
     control_epoch: Arc<AtomicU64>,
-    /// Deslocamento estimado desde a posição padrão, em ms de motor
-    /// acumulados por eixo ([pan, tilt]). A câmera não informa posição
-    /// absoluta, então o retorno é feito desfazendo esse deslocamento.
-    home_offset: Arc<Mutex<[i64; 2]>>,
+    /// Movimentos reais desde a posição padrão (direção, ms medidos entre o
+    /// início e o stop). A câmera não informa posição absoluta; o retorno
+    /// refaz cada movimento ao contrário, do último ao primeiro, com a mesma
+    /// duração. Pulsos iguais se anulam mesmo com o motor não linear
+    /// (aceleração e inércia), o que somar ms pedidos não garante.
+    moves: Arc<Mutex<Vec<(PtzDirection, u64)>>>,
     /// Geração do retorno em andamento; qualquer PTZ externo a incrementa.
     home_run: AtomicU64,
+    /// Retorno à posição padrão em andamento (refazendo o diário).
+    returning: AtomicBool,
     frames: broadcast::Sender<Vec<u8>>,
     audio: broadcast::Sender<Vec<u8>>,
     bootstrap_frame: Arc<Mutex<Option<Vec<u8>>>>,
@@ -190,12 +198,14 @@ enum CameraCommand {
         epoch: u64,
         automatic: bool,
         pulse_ms: u64,
+        /// Pulso de retorno à posição padrão: duração exata e fora do diário.
+        homing: bool,
         queued: Instant,
         reply: std_mpsc::SyncSender<Result<(), String>>,
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum PtzDirection {
     Up,
     Down,
@@ -216,14 +226,13 @@ impl PtzDirection {
         }
     }
 
-    /// Eixo ([0] pan, [1] tilt) e sentido do movimento; `None` para stop.
-    fn axis(self) -> Option<(usize, i64)> {
+    fn opposite(self) -> Self {
         match self {
-            Self::Right => Some((0, 1)),
-            Self::Left => Some((0, -1)),
-            Self::Down => Some((1, 1)),
-            Self::Up => Some((1, -1)),
-            Self::Stop => None,
+            Self::Right => Self::Left,
+            Self::Left => Self::Right,
+            Self::Down => Self::Up,
+            Self::Up => Self::Down,
+            Self::Stop => Self::Stop,
         }
     }
 
@@ -476,6 +485,10 @@ async fn hls_file(
 struct PtzOptions {
     epoch: Option<u64>,
     pulse_ms: Option<u64>,
+    /// Ajuste fino da IA (comparação com a foto da posição padrão): aceita
+    /// pulsos curtos (20 ms) e não entra no diário.
+    #[serde(default)]
+    fine: bool,
 }
 
 async fn tracking_session(
@@ -499,21 +512,24 @@ async fn ptz(
     let epoch = options
         .epoch
         .unwrap_or_else(|| session.control_epoch.fetch_add(1, Ordering::SeqCst) + 1);
+    // Qualquer PTZ interrompe um retorno em andamento.
     session.home_run.fetch_add(1, Ordering::SeqCst);
-    send_pulse(session, parsed, epoch, automatic, options.pulse_ms.unwrap_or(150)).await?;
+    session.returning.store(false, Ordering::SeqCst);
+    let fine = automatic && options.fine;
+    send_pulse(session, parsed, epoch, automatic, fine, options.pulse_ms.unwrap_or(150)).await?;
     Ok(Json(PtzResult {
         ok: true,
         direction,
     }))
 }
 
-/// Envia um pulso PTZ ao worker e, se aceito, soma o movimento ao
-/// deslocamento em relação à posição padrão.
+/// Envia um pulso PTZ ao worker; o worker registra o movimento real.
 async fn send_pulse(
     session: Arc<CameraSession>,
     parsed: PtzDirection,
     epoch: u64,
     automatic: bool,
+    homing: bool,
     pulse_ms: u64,
 ) -> Result<(), ApiError> {
     tokio::task::spawn_blocking(move || {
@@ -525,6 +541,7 @@ async fn send_pulse(
                 epoch,
                 automatic,
                 pulse_ms,
+                homing,
                 queued: Instant::now(),
                 reply,
             })
@@ -533,10 +550,6 @@ async fn send_pulse(
             .recv_timeout(Duration::from_millis(500))
             .map_err(|_| ApiError::bad_gateway("timeout enviando PTZ"))?
             .map_err(ApiError::bad_gateway)?;
-        if let Some((axis, sign)) = parsed.axis() {
-            // Mesmo limite aplicado pelo PulseGuard no worker.
-            session.home_offset.lock().unwrap()[axis] += sign * pulse_ms.clamp(80, 200) as i64;
-        }
         Ok(())
     })
     .await
@@ -549,8 +562,28 @@ async fn set_home(
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session = get_or_start_session(&state, &name)?;
-    *session.home_offset.lock().unwrap() = [0, 0];
-    Ok(Json(serde_json::json!({"ok":true})))
+    session.moves.lock().unwrap().clear();
+    let set_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut settings = state.settings.lock().unwrap();
+    settings.entry(name).or_default().home_set_at = set_at;
+    save_settings(&state.settings_path, &settings)
+        .map_err(|error| ApiError::internal(format!("falha ao salvar configurações: {error}")))?;
+    Ok(Json(serde_json::json!({"ok":true,"home_set_at":set_at})))
+}
+
+/// Estado do retorno à posição padrão, para a IA saber quando o diário
+/// terminou e o ajuste fino pela foto pode começar.
+async fn home_status(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_or_start_session(&state, &name)?;
+    Ok(Json(serde_json::json!({
+        "returning": session.returning.load(Ordering::SeqCst),
+        "pending_moves": session.moves.lock().unwrap().len(),
+    })))
 }
 
 /// Volta para a posição padrão desfazendo o deslocamento acumulado. Qualquer
@@ -566,30 +599,29 @@ async fn go_home(
         .epoch
         .unwrap_or_else(|| session.control_epoch.fetch_add(1, Ordering::SeqCst) + 1);
     let run = session.home_run.fetch_add(1, Ordering::SeqCst) + 1;
+    session.returning.store(true, Ordering::SeqCst);
     tokio::spawn(async move {
         loop {
             if session.control_epoch.load(Ordering::SeqCst) != epoch
                 || session.home_run.load(Ordering::SeqCst) != run
             {
-                return;
+                break;
             }
-            let offset = *session.home_offset.lock().unwrap();
-            let axis = if offset[0].abs() >= offset[1].abs() { 0 } else { 1 };
-            let remaining = offset[axis];
-            if remaining.abs() < 80 {
-                return;
-            }
-            let direction = match (axis, remaining > 0) {
-                (0, true) => PtzDirection::Left,
-                (0, false) => PtzDirection::Right,
-                (_, true) => PtzDirection::Up,
-                (_, false) => PtzDirection::Down,
+            let Some((direction, millis)) = session.moves.lock().unwrap().pop() else {
+                break;
             };
-            let pulse = remaining.unsigned_abs().min(200);
-            if send_pulse(session.clone(), direction, epoch, false, pulse).await.is_err() {
-                return;
+            if send_pulse(session.clone(), direction.opposite(), epoch, false, true, millis)
+                .await
+                .is_err()
+            {
+                session.moves.lock().unwrap().push((direction, millis));
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(pulse + 150)).await;
+            // Espera o motor parar de vez antes do próximo movimento.
+            tokio::time::sleep(Duration::from_millis(millis + 250)).await;
+        }
+        if session.home_run.load(Ordering::SeqCst) == run {
+            session.returning.store(false, Ordering::SeqCst);
         }
     });
     Ok(Json(serde_json::json!({"epoch":epoch})))
@@ -696,14 +728,16 @@ impl CameraSession {
         let (frames, _) = broadcast::channel(128);
         let (audio, _) = broadcast::channel(256);
         let (commands, command_rx) = std_mpsc::channel();
+        let moves = Arc::new(Mutex::new(Vec::new()));
         let status = Arc::new(Mutex::new(CameraStatus::Connecting));
         let bootstrap_frame = Arc::new(Mutex::new(None));
         let hls_dir = live_dir.join(safe_camera_name(&camera.name));
         clean_hls_directory(&hls_dir);
         let session = Arc::new(Self {
             control_epoch: control_epoch.clone(),
-            home_offset: Arc::new(Mutex::new([0, 0])),
+            moves: moves.clone(),
             home_run: AtomicU64::new(0),
+            returning: AtomicBool::new(false),
             frames: frames.clone(),
             audio: audio.clone(),
             bootstrap_frame: bootstrap_frame.clone(),
@@ -721,6 +755,7 @@ impl CameraSession {
                     audio,
                     bootstrap_frame,
                     command_rx,
+                    &moves,
                     &status,
                     hls_dir,
                     record,
@@ -738,6 +773,7 @@ fn camera_worker(
     audio: broadcast::Sender<Vec<u8>>,
     bootstrap_frame: Arc<Mutex<Option<Vec<u8>>>>,
     commands: std_mpsc::Receiver<CameraCommand>,
+    moves: &Mutex<Vec<(PtzDirection, u64)>>,
     status: &Mutex<CameraStatus>,
     hls_dir: PathBuf,
     record: Arc<RecordConfig>,
@@ -759,6 +795,7 @@ fn camera_worker(
                     &audio,
                     &bootstrap_frame,
                     &commands,
+                    moves,
                     &hls_dir,
                     &camera.name,
                     &record,
@@ -797,6 +834,7 @@ fn run_connected(
     audio: &broadcast::Sender<Vec<u8>>,
     bootstrap_frame: &Mutex<Option<Vec<u8>>>,
     commands: &std_mpsc::Receiver<CameraCommand>,
+    moves: &Mutex<Vec<(PtzDirection, u64)>>,
     hls_dir: &std::path::Path,
     camera_name: &str,
     record: &RecordConfig,
@@ -813,6 +851,18 @@ fn run_connected(
     let mut received = [0u8; 64 * 1024];
     let mut command_number = 3u16;
     let mut guard = ptz::PulseGuard::default();
+    // Movimento em curso para o diário da posição padrão (None = parado ou
+    // pulso de retorno, que não entra no diário).
+    let mut moving: Option<(PtzDirection, Instant)> = None;
+    let finish = |moving: &mut Option<(PtzDirection, Instant)>| {
+        if let Some((direction, started)) = moving.take() {
+            let mut moves = moves.lock().unwrap();
+            if moves.len() >= 4096 {
+                moves.remove(0);
+            }
+            moves.push((direction, started.elapsed().as_millis() as u64));
+        }
+    };
     let mut active_epoch = control_epoch.load(Ordering::SeqCst);
     let mut last_packet = Instant::now();
     let mut audio_active = false;
@@ -837,6 +887,7 @@ fn run_connected(
         if guard.stop_due(Instant::now()) || active_epoch != control_epoch.load(Ordering::SeqCst) {
             send_ptz(transport, auth, PtzDirection::Stop, command_number)?;
             command_number = command_number.wrapping_add(1);
+            finish(&mut moving);
             guard.stopped();
             active_epoch = control_epoch.load(Ordering::SeqCst);
         }
@@ -845,17 +896,24 @@ fn run_connected(
             epoch,
             automatic,
             pulse_ms,
+            homing,
             queued,
             reply,
         }) = commands.try_recv()
         {
-            if epoch != control_epoch.load(Ordering::SeqCst)
-                || queued.elapsed() > Duration::from_millis(250)
-            {
-                let _ = reply.send(Err("comando PTZ expirado ou cancelado".into()));
+            // "outro controle assumiu" é o sinal que o horys-tracker usa para
+            // pausar; não mude o texto sem mudar ai/tracker.py.
+            if epoch != control_epoch.load(Ordering::SeqCst) {
+                let _ = reply.send(Err("PTZ cancelado: outro controle assumiu".into()));
                 continue;
             }
-            if direction.value().is_some() && !guard.start(Instant::now(), pulse_ms, automatic) {
+            if queued.elapsed() > Duration::from_millis(250) {
+                let _ = reply.send(Err("comando PTZ expirado".into()));
+                continue;
+            }
+            if direction.value().is_some()
+                && !guard.start(Instant::now(), pulse_ms, automatic, homing)
+            {
                 let _ = reply.send(Err("limite de frequência PTZ".into()));
                 continue;
             }
@@ -863,6 +921,14 @@ fn run_connected(
                 guard.stopped();
             }
             active_epoch = epoch;
+            // Repetir a mesma direção (botão segurado) não para o motor:
+            // continua o mesmo movimento no diário.
+            if moving.is_none_or(|(current, _)| current != direction) {
+                finish(&mut moving);
+                if direction.value().is_some() && !homing {
+                    moving = Some((direction, Instant::now()));
+                }
+            }
             let result = send_ptz(transport, auth, direction, command_number);
             command_number = command_number.wrapping_add(1);
             let _ = reply.send(result);
@@ -1606,7 +1672,7 @@ fn app(state: AppState) -> Router {
         .route("/cameras/{name}/recordings", get(list_recordings))
         .route("/cameras/{name}/recordings/{file}", get(recording_file))
         .route("/cameras/{name}/ptz/{direction}", post(ptz))
-        .route("/cameras/{name}/home", post(set_home))
+        .route("/cameras/{name}/home", get(home_status).post(set_home))
         .route("/cameras/{name}/home/return", post(go_home))
         .with_state(state)
 }

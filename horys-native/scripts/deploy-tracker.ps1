@@ -12,7 +12,7 @@ $bundle = Join-Path $env:TEMP 'horys-deploy.tar.gz'
 
 # Só o necessário para compilar o servidor e rodar a IA (sem target/ nem .venv).
 tar -czf $bundle -C $root Cargo.toml Cargo.lock crates `
-  ai/worker.py ai/tracker.py ai/requirements.txt ai/models/yolox_nano.onnx `
+  ai/worker.py ai/tracker.py ai/homing.py ai/requirements.txt ai/models/yolox_nano.onnx `
   deploy/horys-tracker.service
 if ($LASTEXITCODE -ne 0) { throw "Falha empacotando o código (código $LASTEXITCODE)." }
 scp -P $Port $bundle "${Remote}:/tmp/horys-deploy.tar.gz"
@@ -33,7 +33,7 @@ sudo install -o horys -g horys -m 755 $HOME/.cache/horys-target/release/horys-se
 sudo mv /opt/horys/horys-server.new /opt/horys/horys-server
 
 sudo mkdir -p /opt/horys/ai/models
-sudo install -m 644 ai/worker.py ai/tracker.py ai/requirements.txt /opt/horys/ai/
+sudo install -m 644 ai/worker.py ai/tracker.py ai/homing.py ai/requirements.txt /opt/horys/ai/
 sudo install -m 644 ai/models/yolox_nano.onnx /opt/horys/ai/models/
 sudo install -m 644 deploy/horys-tracker.service /etc/systemd/system/
 sudo chown -R horys:horys /opt/horys/ai

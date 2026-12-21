@@ -18,11 +18,11 @@ cv2.setNumThreads(1)
 
 
 class Detector:
-    def __init__(self, model, provider='CPUExecutionProvider'):
+    def __init__(self, model, provider='CPUExecutionProvider', threads=2):
         if provider not in ort.get_available_providers():
             raise ValueError(f'Execution provider indisponível: {provider}')
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.enable_mem_pattern = provider != 'DmlExecutionProvider'
@@ -82,21 +82,21 @@ class Detector:
 class Tracker:
     def __init__(self):
         # library scales lost_track_buffer by fps/30: 30 -> 1 second at 10fps.
-        self.tracker = sv.ByteTrack(track_activation_threshold=0.5,
+        # Objects are already rejected by the person-argmax filter in detect().
+        self.tracker = sv.ByteTrack(track_activation_threshold=0.4,
                                     lost_track_buffer=30, frame_rate=10,
-                                    minimum_consecutive_frames=3)
+                                    minimum_consecutive_frames=2)
         self.last = time.monotonic()
         self.generation = 0
 
     def update(self, detections, now=None):
         now = time.monotonic() if now is None else now
-        # Expire lost tracks according to elapsed time even when input stalls.
-        if now - self.last > 1.5:
+        # Stalls over 3 s drop every track (short video hiccups keep the IDs). Shorter gaps are NOT padded with empty
+        # frames: on a busy server (~3 fps) padding broke every new track
+        # before minimum_consecutive_frames was reached.
+        if now - self.last > 3.0:
             self.tracker.reset()
             self.generation += 1
-        else:
-            for _ in range(max(0, int((now - self.last) * 10) - 1)):
-                self.tracker.update_with_detections(sv.Detections.empty())
         self.last = now
         result = self.tracker.update_with_detections(detections)
         # Never reuse an ID after a reset: a pinned target must not become a
