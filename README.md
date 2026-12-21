@@ -143,8 +143,8 @@ Requisitos:
 - Python 3.10+, só para a IA.
 
 ```powershell
-git clone https://github.com/arturveiga/horys-camera.git
-cd horys-camera/horys-native
+git clone https://github.com/arturveiga/perukinha-camera.git
+cd perukinha-camera/horys-native
 .\scripts\build.ps1          # Linux/macOS: ./scripts/build.sh
 ```
 
