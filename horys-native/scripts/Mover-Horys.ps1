@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ipaddress]$ServerIp, [Parameter(Mandatory)][string]$User, [switch]$ListOnly)
+param([Parameter(Mandatory)][ipaddress]$ServerIp, [Parameter(Mandatory)][string]$User, [switch]$ListOnly, [ValidateRange(1,8)][int]$Parallel = 4)
 $ErrorActionPreference = 'Stop'
 $lock = [IO.File]::Open('D:\CAMERA\.transfer.lock','OpenOrCreate','ReadWrite','None')
 try {
@@ -33,33 +33,68 @@ $queue = @(
 )
 Write-Host "Na fila: $($queue.Count). Videos recentes ficam no servidor por pelo menos 2 horas." -ForegroundColor Cyan
 if ($ListOnly) { return }
-$i = 0
-foreach ($file in $queue) {
-    $i++
-    $relative = $file.Substring($root.Length + 1)
-    Write-Host "[$i/$($queue.Count)] $relative - verificando origem..." -ForegroundColor Cyan
-    $target = Join-Path $destination ($relative.Replace('/', '\'))
+# Runs in a runspace: copies and verifies one file. Never removes the source.
+$copyWorker = {
+    param($file, $target, $server, $sshOptions)
+    # ssh/scp warnings on stderr become error records here; only exit codes matter.
+    $ErrorActionPreference = 'Continue'
     $temporary = "$target.horys-partial"
-    $remoteHash = & ssh @sshOptions $server "sha256sum -- '$file'"
+    $remoteHash = [string](& ssh -n @sshOptions $server "sha256sum -- '$file'" 2>$null)
     if ($LASTEXITCODE -ne 0 -or $remoteHash -notmatch '^([0-9a-f]{64})\s') { throw "Falha ao verificar origem: $file" }
     $expected = $Matches[1]
-
+    $ErrorActionPreference = 'Stop'
     if (!(Test-Path -LiteralPath $target -PathType Leaf)) {
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
-        Write-Host "Copiando para $target..."
-        & scp @sshOptions "${server}:$file" "$temporary"
-        if ($LASTEXITCODE -ne 0) { throw "Falha na transferência: $file" }
-        Write-Host "Conferindo copia..."
-        if ((Get-FileHash -LiteralPath $temporary).Hash -ne $expected) { throw "Cópia incompleta: $file" }
+        $ErrorActionPreference = 'Continue'
+        $scpOutput = & scp -q @sshOptions "${server}:$file" "$temporary" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Falha na transferencia: $file $scpOutput" }
+        $ErrorActionPreference = 'Stop'
+        if ((Get-FileHash -LiteralPath $temporary).Hash -ne $expected) { throw "Copia incompleta: $file" }
         [IO.File]::Move($temporary, $target)
     }
-    Write-Host "Verificando arquivo final em $target..."
     if ((Get-FileHash -LiteralPath $target).Hash -ne $expected) { throw "Conflito no destino: $target" }
-    Write-Host "Copia confirmada. Removendo origem..."
-    & ssh @sshOptions $server "sudo -n -u horys /usr/local/sbin/horys-remove-verified '$relative' '$expected'"
-    if ($LASTEXITCODE -ne 0) { throw "Cópia verificada. Remoção recusada no Ubuntu: $file" }
+    $expected
 }
 
-Write-Host "Concluido: $i de $($queue.Count) videos em $destination." -ForegroundColor Green
+$done = 0
+$failures = @()
+$pool = [runspacefactory]::CreateRunspacePool(1, $Parallel)
+$pool.Open()
+try {
+    Write-Host "Copiando ate $Parallel videos ao mesmo tempo..." -ForegroundColor Cyan
+    $pending = @(foreach ($file in $queue) {
+        $relative = $file.Substring($root.Length + 1)
+        $target = Join-Path $destination ($relative.Replace('/', '\'))
+        $shell = [powershell]::Create()
+        $shell.RunspacePool = $pool
+        [void]$shell.AddScript($copyWorker.ToString()).AddArgument($file).AddArgument($target).AddArgument($server).AddArgument($sshOptions)
+        [pscustomobject]@{ Relative = $relative; Shell = $shell; Handle = $shell.BeginInvoke() }
+    })
+    while ($pending.Count) {
+        $ready = @($pending | Where-Object { $_.Handle.IsCompleted })
+        if (!$ready.Count) { Start-Sleep -Milliseconds 200; continue }
+        $pending = @($pending | Where-Object { $ready -notcontains $_ })
+        foreach ($job in $ready) {
+            $relative = $job.Relative
+            try {
+                $expected = [string]($job.Shell.EndInvoke($job.Handle) | Select-Object -Last 1)
+                if ($expected -notmatch '^[0-9a-f]{64}$') { throw "Copia sem confirmacao: $relative" }
+                Write-Host "Copia confirmada. Removendo origem: $relative"
+                # Removals stay sequential. cd / because horys cannot enter the SSH user's home,
+                # and find fails when it cannot return to its initial directory.
+                & ssh -n @sshOptions $server "cd / && sudo -n -u horys /usr/local/sbin/horys-remove-verified '$relative' '$expected'"
+                if ($LASTEXITCODE -ne 0) { throw "Copia verificada, mas a remocao falhou no Ubuntu: $relative" }
+                $done++
+                Write-Host "[$done/$($queue.Count)] $relative" -ForegroundColor Green
+            } catch {
+                $failures += $relative
+                Write-Host "FALHA $relative - $($_.Exception.GetBaseException().Message)" -ForegroundColor Red
+            } finally { $job.Shell.Dispose() }
+        }
+    }
+} finally { $pool.Dispose() }
+
+if ($failures.Count) { throw "$($failures.Count) de $($queue.Count) videos falharam. Rode de novo para tentar outra vez." }
+Write-Host "Concluido: $done de $($queue.Count) videos em $destination." -ForegroundColor Green
 } finally { $lock.Dispose() }
 
