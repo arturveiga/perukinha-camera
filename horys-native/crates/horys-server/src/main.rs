@@ -14,7 +14,7 @@ use horys_core::{
     encode_command, password_hmac, ptz_direction_payload, ptz_stop_payload, start_realtime_payload,
     stop_realtime_payload,
 };
-use horys_pppp::{Transport, relay::RelayTransport};
+use horys_pppp::{ConnectionMode, Transport, relay::RelayTransport};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -779,13 +779,24 @@ fn camera_worker(
     record: Arc<RecordConfig>,
 ) {
     let mut retry = Duration::from_secs(1);
+    // A LAN session that opens but never shows video would otherwise be
+    // chosen forever; the attempt right after one goes through the relay.
+    let mut allow_lan = true;
     loop {
         control_epoch.fetch_add(1, Ordering::SeqCst);
         *bootstrap_frame.lock().unwrap() = None;
         *status.lock().unwrap() = CameraStatus::Connecting;
-        match connect(&camera) {
+        match connect(&camera, std::mem::replace(&mut allow_lan, true)) {
             Ok((mut transport, decrypt_key, auth)) => {
                 retry = Duration::from_secs(1);
+                let over_lan = transport
+                    .check()
+                    .is_ok_and(|session| session.mode == ConnectionMode::Lan);
+                eprintln!(
+                    "{}: sessão aberta {}",
+                    camera.name,
+                    if over_lan { "pela LAN" } else { "pelo relay" }
+                );
                 let result = run_connected(
                     &control_epoch,
                     &mut transport,
@@ -811,6 +822,8 @@ fn camera_worker(
                 );
                 let _ = send_command(&mut transport, &auth, CMD_STOP_AUDIO, u16::MAX - 1, &[0; 8]);
                 let _ = transport.close();
+                let streamed = matches!(*status.lock().unwrap(), CameraStatus::Streaming);
+                allow_lan = !over_lan || streamed;
                 let detail = result.err().unwrap_or_else(|| "sessão encerrada".into());
                 *status.lock().unwrap() = CameraStatus::Retrying(detail.clone());
                 eprintln!("{}: reconectando após {detail}", camera.name);
@@ -1351,10 +1364,16 @@ struct SessionAuth {
     nonce_prefix: String,
 }
 
-fn connect(camera: &Camera) -> Result<(RelayTransport, Option<[u8; 16]>, SessionAuth), String> {
+fn connect(
+    camera: &Camera,
+    allow_lan: bool,
+) -> Result<(RelayTransport, Option<[u8; 16]>, SessionAuth), String> {
     let connect_key = camera.license.split(':').next().unwrap_or(&camera.license);
     let mut transport = RelayTransport::with_server_string(connect_key, &camera.init_string)
         .map_err(|error| error.to_string())?;
+    if allow_lan {
+        transport = transport.with_lan_discovery();
+    }
     transport
         .connect(&camera.p2pid)
         .map_err(|error| error.to_string())?;

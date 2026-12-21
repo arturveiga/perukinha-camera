@@ -8,6 +8,7 @@ license.workspace = true
 thiserror.workspace = true
 hmac.workspace = true
 sha1.workspace = true
+if-addrs = "0.13"
 
 [dev-dependencies]
 hex = "0.4"

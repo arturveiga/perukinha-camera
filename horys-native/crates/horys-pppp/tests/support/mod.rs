@@ -34,6 +34,10 @@ pub struct FakeCameraConfig {
     pub reorder: bool,
     /// Reenvia o primeiro pacote de vídeo para exercitar o descarte de duplicata.
     pub duplicate_first: bool,
+    /// Atende à busca LAN (0x30) e abre sessão direta, sem relay.
+    pub lan: bool,
+    /// Responde à busca LAN com o DID de outra câmera.
+    pub lan_wrong_did: bool,
 }
 
 impl FakeCameraConfig {
@@ -45,6 +49,8 @@ impl FakeCameraConfig {
             video_channel: 1,
             reorder: false,
             duplicate_first: false,
+            lan: false,
+            lan_wrong_did: false,
         }
     }
 }
@@ -175,6 +181,30 @@ impl Worker {
             // Hello e pedido P2P: o caminho direto não é simulado, então a
             // câmera falsa só deixa o cliente cair no relay.
             0x00 | 0x20 | 0xe1 => {}
+            0x30 if self.config.lan => {
+                if self.check_did(kind, payload) {
+                    let mut punch = [0x5a; 44];
+                    punch[..20].copy_from_slice(&payload[..20]);
+                    if self.config.lan_wrong_did {
+                        punch[11] ^= 1;
+                    }
+                    self.send(peer, 0x41, &punch);
+                }
+            }
+            0x30 => {}
+            // O cliente precisa devolver o punch assinado sem alterar nada.
+            0x41 if self.config.lan => {
+                if payload.len() != 44 || payload[20..] != [0x5a; 24] {
+                    return self.reject("0x41: punch LAN alterado".into());
+                }
+                self.send(peer, 0x42, &[0; 40]);
+            }
+            0x43 if self.config.lan => {
+                if !std::mem::replace(&mut self.log.lock().unwrap().session_open, true) {
+                    self.send(peer, 0xe0, &[]);
+                    self.send_video(peer);
+                }
+            }
             0x87 => {
                 if self.check_did(kind, payload) {
                     let mut list = 1u32.to_le_bytes().to_vec();

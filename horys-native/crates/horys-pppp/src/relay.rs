@@ -36,9 +36,23 @@ pub struct RelaySession {
 pub struct RelayTransport {
     connect_key: String,
     discovery_servers: Vec<SocketAddrV4>,
+    lan: LanSearch,
+    mode: ConnectionMode,
     session: Option<RelaySession>,
     channels: [ChannelState; 8],
 }
+
+/// Where to look for the camera before falling back to the relay.
+enum LanSearch {
+    Disabled,
+    /// Broadcast address of every active IPv4 interface.
+    Interfaces,
+    Targets(Vec<SocketAddrV4>),
+}
+
+const LAN_PORT: u16 = 32108;
+/// Cameras answer within milliseconds; keep the relay fallback quick.
+const LAN_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 // A live viewer must prefer the newest image over lossless playback of old
 // packets. Once a channel has accumulated this much unread data, the session
@@ -69,11 +83,32 @@ impl RelayProbe {
     /// advertisement with a device-side key, so the client must reflect that
     /// authenticated 0x41 payload instead of synthesizing a new one.
     pub fn establish_ap_lan(&self, device_id: &str) -> Result<RelaySession, TransportError> {
+        let destination = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 255), LAN_PORT);
+        // The AP has a single camera and callers may not know its real DID.
+        self.search_and_open(device_id, &[destination], Duration::from_secs(5), false)
+    }
+
+    /// Opens a direct session with a paired camera on the home network, using
+    /// no cloud server. Only the camera whose DID matches is accepted.
+    pub fn establish_lan(
+        &self,
+        device_id: &str,
+        destinations: &[SocketAddrV4],
+    ) -> Result<RelaySession, TransportError> {
+        self.search_and_open(device_id, destinations, LAN_SEARCH_TIMEOUT, true)
+    }
+
+    fn search_and_open(
+        &self,
+        device_id: &str,
+        destinations: &[SocketAddrV4],
+        timeout: Duration,
+        match_device: bool,
+    ) -> Result<RelaySession, TransportError> {
         let search = lan_search_request(device_id)?;
-        let destination = SocketAddrV4::new(Ipv4Addr::new(192, 168, 10, 255), 32108);
         self.socket.set_broadcast(true)?;
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         let mut next_send = Instant::now();
         let (punch, peer) = loop {
             if Instant::now() >= deadline {
@@ -82,12 +117,28 @@ impl RelayProbe {
                 ));
             }
             if Instant::now() >= next_send {
-                self.socket.send_to(&search, destination)?;
+                let mut sent = false;
+                let mut last_error = None;
+                // One interface without a route must not hide the others.
+                for destination in destinations {
+                    match self.socket.send_to(&search, destination) {
+                        Ok(_) => sent = true,
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                if !sent {
+                    return Err(last_error.map_or_else(
+                        || TransportError::Other("nenhuma rede local para buscar".into()),
+                        Into::into,
+                    ));
+                }
                 next_send = Instant::now() + Duration::from_millis(400);
             }
             if let Some((packet, sender)) = self.receive()?
                 && packet.header.message_type == 0x41
                 && packet.payload.len() == 44
+                // Both packets start with the 20-byte binary DID.
+                && (!match_device || packet.payload[..20] == search[4..24])
             {
                 let SocketAddr::V4(peer) = sender else {
                     continue;
@@ -497,6 +548,8 @@ impl RelayTransport {
         Self {
             connect_key: connect_key.into(),
             discovery_servers: DISCOVERY_SERVERS.to_vec(),
+            lan: LanSearch::Disabled,
+            mode: ConnectionMode::Unknown,
             session: None,
             channels: std::array::from_fn(|_| ChannelState::default()),
         }
@@ -509,6 +562,8 @@ impl RelayTransport {
         Ok(Self {
             connect_key: connect_key.into(),
             discovery_servers: decode_server_string(server_string)?,
+            lan: LanSearch::Disabled,
+            mode: ConnectionMode::Unknown,
             session: None,
             channels: std::array::from_fn(|_| ChannelState::default()),
         })
@@ -523,9 +578,34 @@ impl RelayTransport {
         Self {
             connect_key: connect_key.into(),
             discovery_servers,
+            lan: LanSearch::Disabled,
+            mode: ConnectionMode::Unknown,
             session: None,
             channels: std::array::from_fn(|_| ChannelState::default()),
         }
+    }
+
+    /// Tries the local network before the relay on every `connect`.
+    pub fn with_lan_discovery(mut self) -> Self {
+        self.lan = LanSearch::Interfaces;
+        self
+    }
+
+    /// Like `with_lan_discovery`, but searches only the given addresses.
+    pub fn with_lan_targets(mut self, targets: Vec<SocketAddrV4>) -> Self {
+        self.lan = LanSearch::Targets(targets);
+        self
+    }
+
+    fn connect_lan(&self, device_id: &str) -> Result<Option<RelaySession>, TransportError> {
+        let targets = match &self.lan {
+            LanSearch::Disabled => return Ok(None),
+            LanSearch::Interfaces => lan_broadcast_targets()?,
+            LanSearch::Targets(targets) => targets.clone(),
+        };
+        RelayProbe::bind()?
+            .establish_lan(device_id, &targets)
+            .map(Some)
     }
 
     pub fn read_any(&mut self, output: &mut [u8]) -> Result<(u8, usize), TransportError> {
@@ -634,11 +714,43 @@ impl RelayTransport {
     }
 }
 
+/// Broadcast address of every active, non-loopback IPv4 interface.
+fn lan_broadcast_targets() -> Result<Vec<SocketAddrV4>, TransportError> {
+    let mut targets: Vec<_> = if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(address) => broadcast_address(address.ip, address.netmask),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .map(|address| SocketAddrV4::new(address, LAN_PORT))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    Ok(targets)
+}
+
+/// Only private networks: the search must never leave the home.
+fn broadcast_address(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mask = u32::from(netmask);
+    (ip.is_private() && mask.leading_ones() < 31).then(|| Ipv4Addr::from(u32::from(ip) | !mask))
+}
+
 impl Transport for RelayTransport {
     fn connect(&mut self, device_id: &str) -> Result<(), TransportError> {
         if self.session.is_some() {
             return Err(TransportError::Other("transporte já conectado".into()));
         }
+        match self.connect_lan(device_id) {
+            Ok(Some(session)) => {
+                self.session = Some(session);
+                self.mode = ConnectionMode::Lan;
+                self.channels = std::array::from_fn(|_| ChannelState::default());
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("LAN indisponível, usando relay: {error}"),
+        }
+        // Fresh socket: late LAN packets must not reach the relay handshake.
         let probe = RelayProbe::bind()?;
         let servers = probe.discover_relay_servers_with(
             device_id,
@@ -661,6 +773,7 @@ impl Transport for RelayTransport {
             &self.discovery_servers,
         )?;
         self.session = Some(probe.establish(route, device_id, &self.connect_key)?);
+        self.mode = ConnectionMode::Relay;
         self.channels = std::array::from_fn(|_| ChannelState::default());
         Ok(())
     }
@@ -669,7 +782,7 @@ impl Transport for RelayTransport {
         Ok(SessionStatus {
             connected: self.session.is_some(),
             mode: if self.session.is_some() {
-                ConnectionMode::Relay
+                self.mode
             } else {
                 ConnectionMode::Unknown
             },
@@ -1152,5 +1265,20 @@ mod tests {
         assert_eq!(&payload[20..24], &[0xa2, 0x04, 0x01, 0x00]);
         assert_ne!(&payload[24..28], &[0; 4]);
         assert_ne!(&payload[28..44], &[0; 16]);
+    }
+
+    #[test]
+    fn broadcast_covers_private_networks_only() {
+        let mask = Ipv4Addr::new(255, 255, 252, 0);
+        assert_eq!(
+            broadcast_address(Ipv4Addr::new(192, 168, 68, 115), mask),
+            Some(Ipv4Addr::new(192, 168, 71, 255))
+        );
+        assert_eq!(broadcast_address(Ipv4Addr::new(54, 232, 189, 113), mask), None);
+        assert_eq!(broadcast_address(Ipv4Addr::LOCALHOST, mask), None);
+        assert_eq!(
+            broadcast_address(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::BROADCAST),
+            None
+        );
     }
 }

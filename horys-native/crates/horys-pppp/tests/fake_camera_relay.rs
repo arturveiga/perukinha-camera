@@ -81,6 +81,46 @@ fn wrong_connect_key_fails_login() {
     assert!(!log.session_open);
 }
 
+fn connected_with_lan(config: FakeCameraConfig) -> (FakeCamera, RelayTransport) {
+    let camera = FakeCamera::start(config);
+    let mut transport = RelayTransport::with_discovery_servers(KEY, vec![camera.address()])
+        .with_lan_targets(vec![camera.address()]);
+    if let Err(error) = transport.connect(DID) {
+        panic!("connect falhou: {error}; log: {:?}", camera.log());
+    }
+    (camera, transport)
+}
+
+#[test]
+fn lan_session_never_contacts_cloud_servers() {
+    let mut config = FakeCameraConfig::new(DID, KEY);
+    config.lan = true;
+    let (camera, mut transport) = connected_with_lan(config);
+    assert_eq!(transport.check().unwrap().mode, ConnectionMode::Lan);
+    transport.write(0, b"IOCTRL").unwrap();
+    let log = camera.wait_for(Duration::from_secs(2), |log| !log.client_writes.is_empty());
+    assert_eq!(log.client_writes, vec![(0, b"IOCTRL".to_vec())]);
+    assert!(log.rejections.is_empty(), "{log:?}");
+    let cloud = [0x00, 0x20, 0x70, 0x74, 0x80, 0x83, 0x85, 0x87];
+    assert!(!log.received_types.iter().any(|kind| cloud.contains(kind)), "{log:?}");
+}
+
+#[test]
+fn falls_back_to_relay_when_lan_is_silent() {
+    let (camera, transport) = connected_with_lan(FakeCameraConfig::new(DID, KEY));
+    assert_eq!(transport.check().unwrap().mode, ConnectionMode::Relay);
+    assert!(camera.log().received_types.contains(&0x30));
+}
+
+#[test]
+fn ignores_lan_answer_from_another_camera() {
+    let mut config = FakeCameraConfig::new(DID, KEY);
+    config.lan = true;
+    config.lan_wrong_did = true;
+    let (_camera, transport) = connected_with_lan(config);
+    assert_eq!(transport.check().unwrap().mode, ConnectionMode::Relay);
+}
+
 #[test]
 fn close_notifies_camera() {
     let (camera, mut transport) = connected(FakeCameraConfig::new(DID, KEY));

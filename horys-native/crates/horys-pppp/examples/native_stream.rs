@@ -2,12 +2,13 @@ use horys_core::{
     CMD_START_REALTIME, IOCTRL_HEADER_LEN, IoCtrlHeader, TNP_HEADER_LEN, TnpHeader, decrypt_audio,
     decrypt_iframe, encode_command, password_hmac, start_realtime_payload,
 };
-use horys_pppp::relay::{RelayProbe, decode_server_string};
+use horys_pppp::relay::{RelayProbe, RelaySession, decode_server_string};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs,
     io::Write,
+    net::SocketAddrV4,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .ok_or("uso: native_stream <yi-devices.json> [nome] [segundos] [saida.h264]")?;
+        .ok_or("uso: native_stream <yi-devices.json> [nome] [segundos] [saida.h264] [--audio|--stop|--lan <ip>]")?;
     let wanted = env::args().nth(2).unwrap_or_else(|| "Quintal".into());
     let seconds = env::args()
         .nth(3)
@@ -53,20 +54,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let connect_key = device.license.split(':').next().unwrap_or(&device.license);
 
     println!("conectando nativamente a {}", device.name);
-    let probe = RelayProbe::bind()?;
-    let bootstrap = decode_server_string(&device.init_string)?;
-    let servers = probe.discover_relay_servers_with(&device.p2pid, connect_key, &bootstrap)?;
-    let (login_server, login) = servers
-        .iter()
-        .find_map(|server| {
-            probe
-                .login(*server, &device.p2pid, connect_key)
-                .ok()
-                .map(|login| (*server, login))
-        })
-        .ok_or("nenhum relay aceitou o login")?;
-    let route = probe.allocate_with(&device.p2pid, login_server, login, &bootstrap)?;
-    let mut session = probe.establish(route, &device.p2pid, connect_key)?;
+    let lan_only = env::args().nth(5).as_deref() == Some("--lan");
+    let mut session = if lan_only {
+        // Proves the cloud-free path: no relay fallback here.
+        let address = env::args().nth(6).ok_or("--lan exige o IP ou broadcast")?;
+        let target = SocketAddrV4::new(address.parse()?, 32108);
+        RelayProbe::bind()?.establish_lan(&device.p2pid, &[target])?
+    } else {
+        relay_session(device, connect_key)?
+    };
     println!("sessão PPPP pronta; enviando START_REALTIME");
 
     let (account, password) = if device.p2p_encrypt {
@@ -218,6 +214,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("nenhum vídeo H.264 recebido".into());
     }
     Ok(())
+}
+
+fn relay_session(
+    device: &Device,
+    connect_key: &str,
+) -> Result<RelaySession, Box<dyn std::error::Error>> {
+    let probe = RelayProbe::bind()?;
+    let bootstrap = decode_server_string(&device.init_string)?;
+    let servers = probe.discover_relay_servers_with(&device.p2pid, connect_key, &bootstrap)?;
+    let (login_server, login) = servers
+        .iter()
+        .find_map(|server| {
+            probe
+                .login(*server, &device.p2pid, connect_key)
+                .ok()
+                .map(|login| (*server, login))
+        })
+        .ok_or("nenhum relay aceitou o login")?;
+    let route = probe.allocate_with(&device.p2pid, login_server, login, &bootstrap)?;
+    Ok(probe.establish(route, &device.p2pid, connect_key)?)
 }
 
 #[derive(Default)]
