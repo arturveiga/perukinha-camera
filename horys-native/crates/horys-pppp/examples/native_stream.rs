@@ -126,10 +126,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics.0 += 1;
         metrics.1 += data.payload.len() as u64;
         let state = streams.entry(data.channel).or_default();
-        if !state.initialized {
-            state.next_sequence = data.sequence;
-            state.initialized = true;
-        }
         if data.sequence.wrapping_sub(state.next_sequence) < 0x8000 {
             state.pending.entry(data.sequence).or_insert(data.payload);
         }
@@ -238,7 +234,6 @@ fn relay_session(
 
 #[derive(Default)]
 struct StreamState {
-    initialized: bool,
     next_sequence: u16,
     pending: BTreeMap<u16, Vec<u8>>,
     buffer: Vec<u8>,

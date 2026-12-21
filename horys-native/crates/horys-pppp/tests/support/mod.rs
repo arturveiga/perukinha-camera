@@ -30,7 +30,8 @@ pub struct FakeCameraConfig {
     /// Pedaços enviados no canal de vídeo logo depois do handshake.
     pub video: Vec<Vec<u8>>,
     pub video_channel: u8,
-    /// Troca pares vizinhos de pacotes de vídeo para exercitar a reordenação.
+    /// Troca pares vizinhos de pacotes de vídeo, inclusive o primeiro: em
+    /// Wi-Fi ruim o pacote 0 chega depois dos seguintes.
     pub reorder: bool,
     /// Reenvia o primeiro pacote de vídeo para exercitar o descarte de duplicata.
     pub duplicate_first: bool,
@@ -333,11 +334,6 @@ impl Worker {
         if self.config.reorder {
             for pair in packets.chunks_mut(2) {
                 pair.reverse();
-            }
-            // O primeiro pacote precisa chegar primeiro: o cliente usa a
-            // sequência dele como início do canal.
-            if packets.len() >= 2 {
-                packets.swap(0, 1);
             }
         }
         for packet in packets {

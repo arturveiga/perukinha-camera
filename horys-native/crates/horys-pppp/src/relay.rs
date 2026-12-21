@@ -51,8 +51,8 @@ enum LanSearch {
 }
 
 const LAN_PORT: u16 = 32108;
-/// Cameras answer within milliseconds; keep the relay fallback quick.
-const LAN_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Wi-Fi drops broadcasts: answers were seen to take up to 3.4 s.
+const LAN_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 // A live viewer must prefer the newest image over lossless playback of old
 // packets. Once a channel has accumulated this much unread data, the session
@@ -61,7 +61,8 @@ const MAX_LIVE_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct ChannelState {
-    initialized: bool,
+    /// Every channel of a new session starts at 0. Later packets may arrive
+    /// first; the camera resends packet 0 until it is acknowledged.
     next_sequence: u16,
     pending: BTreeMap<u16, Vec<u8>>,
     ready: VecDeque<u8>,
@@ -677,10 +678,6 @@ impl RelayTransport {
         let Some(state) = self.channels.get_mut(index) else {
             return;
         };
-        if !state.initialized {
-            state.next_sequence = data.sequence;
-            state.initialized = true;
-        }
         if data.sequence.wrapping_sub(state.next_sequence) < 0x8000 {
             state.pending.entry(data.sequence).or_insert(data.payload);
         }

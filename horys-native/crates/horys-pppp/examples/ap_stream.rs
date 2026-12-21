@@ -49,10 +49,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let state = streams.entry(data.channel).or_default();
-        if !state.initialized {
-            state.initialized = true;
-            state.next_sequence = data.sequence;
-        }
         if data.sequence.wrapping_sub(state.next_sequence) < 0x8000 {
             state.pending.entry(data.sequence).or_insert(data.payload);
         }
@@ -107,7 +103,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Default)]
 struct StreamState {
-    initialized: bool,
     next_sequence: u16,
     pending: BTreeMap<u16, Vec<u8>>,
     buffer: Vec<u8>,
